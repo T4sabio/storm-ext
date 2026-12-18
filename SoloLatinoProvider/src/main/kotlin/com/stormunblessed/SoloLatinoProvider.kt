@@ -32,9 +32,18 @@ class SoloLatinoProvider : MainAPI() {
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val separator = if (request.data.contains("?")) "&" else "?"
-        val document = app.get("$mainUrl/${request.data}${separator}page=$page").document
-        val home = document.select("div.card")
-            .mapNotNull { it.toSearchResult() }
+        val url = "$mainUrl/${request.data}${separator}page=$page"
+        val document = app.get(url).document
+        val rawCards = document.select("div.card")
+        Log.d(
+            "SoloLatino",
+            "MAIN url=$url | title=${document.title()} | rawCards=${rawCards.size} | firstCard=${rawCards.firstOrNull()?.outerHtml()?.take(1200)}"
+        )
+        val home = rawCards.mapNotNull { it.toSearchResult() }
+        Log.d(
+            "SoloLatino",
+            "MAIN mapped=${home.size} | sample=${home.firstOrNull()?.name} -> ${home.firstOrNull()?.url}"
+        )
         val hasNext = document.selectFirst("a[href*='page=']:contains(›)") != null
         return newHomePageResponse(
             list = HomePageList(
@@ -48,12 +57,23 @@ class SoloLatinoProvider : MainAPI() {
 
     /** Clean whitespace and malformed characters from href attributes the site emits. */
     private fun String?.cleanHref(): String? =
-        this?.trim()?.replace(" ", "%20")
+        this?.trim()?.replace(" ", "%20")?.takeIf { it.isNotBlank() }
 
-    private fun Element.toSearchResult(): SearchResponse {
-        val title = this.selectFirst("div.card__info p.card__title")?.text() ?: "xd"
-        val link = this.selectFirst("a")?.attr("href")?.cleanHref() ?: "xd"
-        val img = this.selectFirst("a div.card__poster-wrap img.card__poster")?.attr("src")
+    private fun Element.toSearchResult(): SearchResponse? {
+        val rawHref = this.selectFirst("a[href]")?.attr("href")?.cleanHref() ?: return null
+        val link = fixUrlNull(rawHref) ?: return null
+        if (link == mainUrl || link == "$mainUrl/" || rawHref == "#") return null
+
+        val imgEl = this.selectFirst("img.card__poster") ?: this.selectFirst("img")
+        val title = this.selectFirst("div.card__info p.card__title")?.text()?.takeIf { it.isNotBlank() }
+            ?: this.selectFirst(".card__title")?.text()?.takeIf { it.isNotBlank() }
+            ?: imgEl?.attr("alt")?.takeIf { it.isNotBlank() }
+            ?: return null
+
+        val img = fixUrlNull(
+            imgEl?.attr("src")?.takeIf { it.isNotBlank() }
+                ?: imgEl?.attr("data-src")?.takeIf { it.isNotBlank() }
+        )
         val type = if (link.contains("/pelicula/")) TvType.Movie else TvType.TvSeries
         return newMovieSearchResponse(title, link, type) {
             this.posterUrl = img
@@ -61,9 +81,19 @@ class SoloLatinoProvider : MainAPI() {
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
-        val document = app.get("$mainUrl/buscar?q=$query").document
-        val results =
-            document.select("div.card").mapNotNull { it.toSearchResult() }
+        val encoded = java.net.URLEncoder.encode(query, "UTF-8")
+        val url = "$mainUrl/buscar?q=$encoded"
+        val document = app.get(url).document
+        val rawCards = document.select("div.card")
+        Log.d(
+            "SoloLatino",
+            "SEARCH url=$url | title=${document.title()} | rawCards=${rawCards.size} | firstCard=${rawCards.firstOrNull()?.outerHtml()?.take(1200)}"
+        )
+        val results = rawCards.mapNotNull { it.toSearchResult() }
+        Log.d(
+            "SoloLatino",
+            "SEARCH mapped=${results.size} | sample=${results.firstOrNull()?.name} -> ${results.firstOrNull()?.url}"
+        )
         return results
     }
 
