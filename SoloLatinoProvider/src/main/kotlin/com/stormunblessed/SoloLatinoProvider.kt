@@ -131,7 +131,6 @@ class SoloLatinoProvider : MainAPI() {
         }
     }
 
-
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -140,9 +139,7 @@ class SoloLatinoProvider : MainAPI() {
     ): Boolean {
         val doc = app.get(data).document
 
-        // Laravel Sanctum CSRF: establish a session and grab the XSRF-TOKEN cookie.
-        // The API rejects X-CSRF-TOKEN from the meta tag ("CSRF token mismatch") and
-        // requires the Origin header plus the URL-decoded cookie as X-XSRF-TOKEN.
+        // Laravel Sanctum CSRF (solo se usa como fallback si no hay data-resolved-url)
         val csrfCookies = app.get("$mainUrl/sanctum/csrf-cookie").cookies
         val xsrfToken = csrfCookies["XSRF-TOKEN"]?.let { raw ->
             try {
@@ -158,7 +155,7 @@ class SoloLatinoProvider : MainAPI() {
             "X-XSRF-TOKEN" to xsrfToken,
             "Origin" to mainUrl,
         )
-        // Language groups ("mx" -> Latino) each hold their own server buttons
+
         val langGroups: List<Pair<String, Elements>> = doc.select("div[data-lang-group]")
             .mapNotNull { group ->
                 val buttons = group.select("button.server-btn")
@@ -170,47 +167,65 @@ class SoloLatinoProvider : MainAPI() {
         langGroups.forEach { (groupLang, buttons) ->
             buttons.amap { btn ->
                 val serverName = btn.text()
-                val token = btn.attr("data-player-token")
-                if (token.isNotBlank()) {
+
+                // 1) Preferir data-resolved-url si está presente (evita el POST que falla)
+                val directUrl = btn.attr("data-resolved-url").takeIf { it.isNotBlank() }
+                val directType = btn.attr("data-resolved-type").takeIf { it.isNotBlank() }
+
+                val resolvedUrl: String
+                val resolvedType: String
+
+                if (directUrl != null) {
+                    resolvedUrl = when {
+                        directUrl.startsWith("//") -> "https:$directUrl"
+                        directUrl.startsWith("/") -> "$mainUrl$directUrl"
+                        else -> directUrl
+                    }
+                    resolvedType = directType ?: "iframe"
+                } else {
+                    // 2) Fallback: POST con el token cifrado (comportamiento anterior)
+                    val token = btn.attr("data-player-token")
+                    if (token.isBlank()) return@amap
                     val response = app.post(
                         "$mainUrl/api/player-url",
                         headers = headers,
                         cookies = csrfCookies,
                         json = mapOf("t" to token)
-                    ).parsedSafe<PlayerResponse>()
-                    response?.let { resolved ->
-                        val url = when {
-                            resolved.url.startsWith("//") -> "https:${resolved.url}"
-                            resolved.url.startsWith("/") -> "$mainUrl${resolved.url}"
-                            resolved.url.startsWith("http") -> resolved.url
-                            else -> return@amap
-                        }
-                        when {
-                            resolved.type == "mp4" -> callback.invoke(
-                                newExtractorLink(
-                                    normalizeSourceServer(serverName),
-                                    standardSourceName(groupLang, serverName),
-                                    url
-                                )
-                            )
-                            url.startsWith("https://embed69.org/") -> {
-                                Embed69Extractor.load(url, data, subtitleCallback, callback)
+                    ).parsedSafe<PlayerResponse>() ?: return@amap
+                    resolvedUrl = when {
+                        response.url.startsWith("//") -> "https:${response.url}"
+                        response.url.startsWith("/") -> "$mainUrl${response.url}"
+                        response.url.startsWith("http") -> response.url
+                        else -> return@amap
+                    }
+                    resolvedType = response.type
+                }
+
+                // 3) Misma lógica de extracción que ya tenías
+                when {
+                    resolvedType == "mp4" -> callback.invoke(
+                        newExtractorLink(
+                            normalizeSourceServer(serverName),
+                            standardSourceName(groupLang, serverName),
+                            resolvedUrl
+                        )
+                    )
+                    resolvedUrl.startsWith("https://embed69.org/") -> {
+                        Embed69Extractor.load(resolvedUrl, data, subtitleCallback, callback)
+                    }
+                    resolvedUrl.startsWith("https://player.pelisserieshoy.com/") -> {
+                        PelisserieshoyExtractor.load(resolvedUrl, subtitleCallback, callback)
+                    }
+                    resolvedUrl.startsWith("https://xupalace.org/video") -> {
+                        val regex = """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
+                        regex.findAll(app.get(resolvedUrl).document.html()).map { it.groupValues[2] }
+                            .toList().amap {
+                                loadSourceNameExtractor(groupLang, it, data, subtitleCallback, callback)
                             }
-                            url.startsWith("https://player.pelisserieshoy.com/") -> {
-                                PelisserieshoyExtractor.load(url, subtitleCallback, callback)
-                            }
-                            url.startsWith("https://xupalace.org/video") -> {
-                                val regex = """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
-                                regex.findAll(app.get(url).document.html()).map { it.groupValues[2] }
-                                    .toList().amap {
-                                        loadSourceNameExtractor(groupLang, it, data, subtitleCallback, callback)
-                                    }
-                            }
-                            else -> {
-                                app.get(url).document.selectFirst("iframe")?.attr("src")?.let {
-                                    loadSourceNameExtractor(groupLang, it, data, subtitleCallback, callback)
-                                }
-                            }
+                    }
+                    else -> {
+                        app.get(resolvedUrl).document.selectFirst("iframe")?.attr("src")?.let {
+                            loadSourceNameExtractor(groupLang, it, data, subtitleCallback, callback)
                         }
                     }
                 }
