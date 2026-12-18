@@ -23,6 +23,24 @@ class SoloLatinoProvider : MainAPI() {
         TvType.Cartoon,
     )
 
+    private val browserUserAgent =
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val browserHeaders = mapOf(
+        "User-Agent" to browserUserAgent,
+        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language" to "es-419,es;q=0.9,en;q=0.8",
+        "Referer" to "$mainUrl/",
+        "Upgrade-Insecure-Requests" to "1",
+        "Sec-Ch-Ua" to "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+        "Sec-Ch-Ua-Mobile" to "?1",
+        "Sec-Ch-Ua-Platform" to "\"Android\"",
+        "Sec-Fetch-Dest" to "document",
+        "Sec-Fetch-Mode" to "navigate",
+        "Sec-Fetch-Site" to "same-origin",
+        "Sec-Fetch-User" to "?1",
+    )
+
     override val mainPage = mainPageOf(
         "peliculas" to "Peliculas",
         "series" to "Series",
@@ -33,12 +51,11 @@ class SoloLatinoProvider : MainAPI() {
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val separator = if (request.data.contains("?")) "&" else "?"
         val url = "$mainUrl/${request.data}${separator}page=$page"
-        val document = app.get(url).document
+        val res = app.get(url, headers = browserHeaders)
+        val document = res.document
         val rawCards = document.select("div.card")
-        Log.d(
-            "SoloLatino",
-            "MAIN url=$url | title=${document.title()} | rawCards=${rawCards.size} | firstCard=${rawCards.firstOrNull()?.outerHtml()?.take(1200)}"
-        )
+        Log.d("SoloLatino", "MAIN code=${res.code} url=$url | title=${document.title()} | rawCards=${rawCards.size}")
+
         val home = rawCards.mapNotNull { it.toSearchResult() }
         Log.d(
             "SoloLatino",
@@ -83,12 +100,11 @@ class SoloLatinoProvider : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val encoded = java.net.URLEncoder.encode(query, "UTF-8")
         val url = "$mainUrl/buscar?q=$encoded"
-        val document = app.get(url).document
+        val res = app.get(url, headers = browserHeaders)
+        val document = res.document
         val rawCards = document.select("div.card")
-        Log.d(
-            "SoloLatino",
-            "SEARCH url=$url | title=${document.title()} | rawCards=${rawCards.size} | firstCard=${rawCards.firstOrNull()?.outerHtml()?.take(1200)}"
-        )
+        Log.d("SoloLatino", "SEARCH code=${res.code} url=$url | title=${document.title()} | rawCards=${rawCards.size}")
+
         val results = rawCards.mapNotNull { it.toSearchResult() }
         Log.d(
             "SoloLatino",
@@ -108,7 +124,7 @@ class SoloLatinoProvider : MainAPI() {
     )
 
     override suspend fun load(url: String): LoadResponse? {
-        val doc = app.get(url).document
+        val doc = app.get(url, headers = browserHeaders).document
         android.util.Log.d("SoloLatino", "URL=$url | title=${doc.title()} | cards=${doc.select("div.card").size}")
         val tvType = if (url.contains("/pelicula/")) TvType.Movie else TvType.TvSeries
 
@@ -176,10 +192,8 @@ class SoloLatinoProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = app.get(data).document
-
-        // Laravel Sanctum CSRF (solo se usa como fallback si no hay data-resolved-url)
-        val csrfCookies = app.get("$mainUrl/sanctum/csrf-cookie").cookies
+        val doc = app.get(data, headers = browserHeaders).document
+        val csrfCookies = app.get("$mainUrl/sanctum/csrf-cookie", headers = browserHeaders).cookies
         val xsrfToken = csrfCookies["XSRF-TOKEN"]?.let { raw ->
             try {
                 URLDecoder.decode(raw, "UTF-8")
@@ -189,10 +203,12 @@ class SoloLatinoProvider : MainAPI() {
         } ?: ""
 
         val headers = mapOf(
+            "User-Agent" to browserUserAgent,
             "Content-Type" to "application/json",
             "Accept" to "application/json",
             "X-XSRF-TOKEN" to xsrfToken,
             "Origin" to mainUrl,
+            "Referer" to data,
         )
 
         val langGroups: List<Pair<String, Elements>> = doc.select("div[data-lang-group]")
