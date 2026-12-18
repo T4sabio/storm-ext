@@ -1,8 +1,6 @@
 # `Storm`
 
-Shortcode: strr
-
-Full URL: https://raw.githubusercontent.com/redblacker8/storm-ext/refs/heads/builds/repo.json
+Full URL: https://raw.githubusercontent.com/T4sabio/storm-ext/refs/heads/builds/repo.json
 
 ## Links
 [Official CloudStream repo](https://github.com/recloudstream/cloudstream) · [CloudStream Wiki](https://cloudstream.miraheze.org/wiki/Main_Page)
