@@ -1,0 +1,9 @@
+{
+  "name": "Storm-ext Fork by T4sabio",
+  "description": "A Storm-ext fork with the T4sabio changes.",
+  "iconUrl": "https://raw.githubusercontent.com/T4sabio/storm-ext/master/assets/repoIcon.jpg",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/T4sabio/storm-ext/refs/heads/builds/plugins.json"
+  ]
+}
