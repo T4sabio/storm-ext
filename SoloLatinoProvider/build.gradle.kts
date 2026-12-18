@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 13
+version = 14
 
 
 cloudstream {
@@ -7,7 +7,7 @@ cloudstream {
     // All of these properties are optional, you can safely remove them
 
     description = "Peliculas, series, animes y cartoons en Español y Español Latio"
-    authors = listOf("T4sabio")
+    authors = listOf("redblacker8")
 
     /**
      * Status int as the following:

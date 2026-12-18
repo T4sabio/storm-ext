@@ -1,6 +1,5 @@
 package com.stormunblessed
 
-import android.util.Log
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.amap
@@ -13,18 +12,19 @@ import java.net.URLEncoder
 /**
  * Custom player for https://player.pelisserieshoy.com (SoloLatino's "Principal" server).
  *
- * Flow:
- *  1. GET /f/{id} with Referer https://sololatino.net/ -> player page (+ session cookies).
- *  2. Extract token `_t`, scrambled `rt` parts `_qk`, and content id `_qc`.
+ * Flow (reverse-engineered from the site's JS):
+ *  1. GET /f/{id} with Referer https://sololatino.net/ to get the player page.
+ *  2. Extract the token `_t`, the scrambled `rt` parts `_qk`, and content id `_qc`.
  *  3. rt = _qk[1]+_qk[3]+_qk[0]+_qk[2]; ao = https://sololatino.net.
- *  4. POST /s.php a=1     -> server list (grouped by language in langs_s).
- *  5. POST /s.php a=click -> unlock.
- *  6. POST /s.php a=2     -> {type,u|url} per server (tk = FNV-1a(rt+"|clk|"+qc)).
+ *  4. POST /s.php a=1  -> server list (grouped by language in langs_s).
+ *  5. POST /s.php a=click -> unlock (avoids the "no_click" rejection).
+ *  6. POST /s.php a=2 (per server, with tk = FNV-1a(rt+"|clk|"+qc)) -> {type,u|url}.
  *
- * NOTE: app.post(data = ...) already URL-encodes the form, so values are sent RAW.
+ * The /s.php endpoints answer 403 to any Referer that is not the player page itself
+ * (the site only issues same-origin fetches), and the CDN refuses direct playback,
+ * so HLS urls are handed to the player through the site's signed /p.php proxy.
  */
 object PelisserieshoyExtractor {
-    private const val TAG = "SoloLatino"
     private const val MAIN_URL = "https://player.pelisserieshoy.com"
     private const val REFERER = "https://sololatino.net/"
     private const val AO = "https://sololatino.net"
@@ -57,130 +57,107 @@ object PelisserieshoyExtractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        try {
-            loadInternal(url, subtitleCallback, callback)
-        } catch (e: Exception) {
-            Log.e(TAG, "PelisserieshoyExtractor falló", e)
-        }
-    }
+        val pageHeaders = mapOf(
+            "Referer" to REFERER,
+            "Origin" to MAIN_URL,
+        )
+        val html = app.get(url, headers = pageHeaders).document.html()
 
-    private suspend fun loadInternal(
-        url: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ) {
-        // 1) Página del player (raw text + cookies de sesión)
-        val page = app.get(url, headers = mapOf("Referer" to REFERER))
-        val html = page.text
-        val cookies = page.cookies
-        Log.d(TAG, "player page -> code=${page.code} len=${html.length} cookies=${cookies.keys}")
+        val token = Regex("""const _t = '([a-f0-9]+)'""").find(html)?.groupValues?.get(1)
+            ?: return
+        val qk = Regex("""_qk=\[([^\]]*)\]""").find(html)?.groupValues?.get(1)
+            ?.let { Regex("\"([^\"]*)\"").findAll(it).map { m -> m.groupValues[1] }.toList() }
+            ?: return
+        val qc = Regex("""_qc="([^"]*)"""").find(html)?.groupValues?.get(1).orEmpty()
 
-        // 2) Variables del JS (regex tolerantes a espacios y tipo de comillas)
-        val token = Regex("""_t\s*=\s*['"]([a-f0-9]+)['"]""").find(html)?.groupValues?.get(1)
-        if (token == null) {
-            Log.e(TAG, "No se encontró _t. html[0..500]=${html.take(500)}")
-            return
-        }
-        val qk = Regex("""_qk\s*=\s*\[([^\]]*)\]""").find(html)?.groupValues?.get(1)
-            ?.let { Regex("""["']([^"']*)["']""").findAll(it).map { m -> m.groupValues[1] }.toList() }
-        if (qk == null || qk.size < 4) {
-            Log.e(TAG, "No se encontró _qk válido: $qk")
-            return
-        }
-        val qc = Regex("""_qc\s*=\s*["']([^"']*)["']""").find(html)?.groupValues?.get(1).orEmpty()
+        if (qk.size < 4) return
         val rt = qk[1] + qk[3] + qk[0] + qk[2]
 
-        // /s.php es same-origin: el Referer debe ser la página del player
+        // /s.php is a same-origin endpoint: the Referer has to be the player page itself.
         val postHeaders = mapOf(
             "Referer" to url,
             "Origin" to MAIN_URL,
-            "X-Requested-With" to "XMLHttpRequest",
+            "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
         )
 
-        // Valores en CRUDO: app.post ya codifica el formulario
-        fun form(a: String, tk: String = "", extra: Map<String, String> = emptyMap()) =
-            mapOf(
-                "a" to a,
+        fun enc(v: String) = URLEncoder.encode(v, "UTF-8")
+
+        // a=1: scan available servers
+        val scan = app.post(
+            "$MAIN_URL/s.php",
+            headers = postHeaders,
+            data = mapOf(
+                "a" to "1",
                 "tok" to token,
-                "rt" to rt,
-                "tk" to tk,
-                "ao" to AO,
-            ) + extra
+                "rt" to enc(rt),
+                "tk" to "",
+                "ao" to enc(AO),
+            )
+        ).parsedSafe<PlayerScanResponse>() ?: return
 
-        // 3) a=1: lista de servidores
-        val scanRes = app.post(
+        // a=click: unlock streams (otherwise a=2 replies "no_click")
+        app.post(
             "$MAIN_URL/s.php",
             headers = postHeaders,
-            cookies = cookies,
-            data = form("1")
+            data = mapOf(
+                "a" to "click",
+                "tok" to token,
+                "rt" to enc(rt),
+                "tk" to "",
+                "ao" to enc(AO),
+            )
         )
-        Log.d(TAG, "scan -> code=${scanRes.code} body=${scanRes.text.take(500)}")
-        val scan = scanRes.parsedSafe<PlayerScanResponse>() ?: return
-
-        // 4) a=click: desbloquea los streams
-        val clickRes = app.post(
-            "$MAIN_URL/s.php",
-            headers = postHeaders,
-            cookies = cookies,
-            data = form("click")
-        )
-        Log.d(TAG, "click -> code=${clickRes.code} body=${clickRes.text.take(200)}")
 
         val tk = fnv1a("$rt|clk|$qc")
 
-        // Agrupa por idioma; si no hay langs_s, usa un solo grupo "LAT"
+        // Group servers by language; fall back to a single "LAT" group if langs_s is absent.
         val langServers: List<Pair<String, List<Pair<String, String>>>> =
             scan.langsS?.entries?.map { (lang, servers) ->
                 lang to servers.mapNotNull { s -> if (s.size >= 2) s[0] to s[1] else null }
             }?.filter { it.second.isNotEmpty() }?.takeIf { it.isNotEmpty() }
-                ?: listOf(
-                    "LAT" to (scan.s?.mapNotNull { s -> if (s.size >= 2) s[0] to s[1] else null }
-                        ?: emptyList())
-                )
-        Log.d(TAG, "servidores: $langServers")
+            ?: listOf(
+                "LAT" to (scan.s?.mapNotNull { s -> if (s.size >= 2) s[0] to s[1] else null }
+                    ?: emptyList())
+            )
 
-        // 5) a=2: resolver cada servidor
         langServers.forEach { (lang, servers) ->
             servers.amap { (serverName, serverId) ->
-                try {
-                    val r = app.post(
-                        "$MAIN_URL/s.php",
-                        headers = postHeaders,
-                        cookies = cookies,
-                        data = form("2", tk, mapOf("v" to serverId))
+                val resolve = app.post(
+                    "$MAIN_URL/s.php",
+                    headers = postHeaders,
+                    data = mapOf(
+                        "a" to "2",
+                        "v" to serverId,
+                        "tok" to token,
+                        "rt" to enc(rt),
+                        "tk" to tk,
+                        "ao" to enc(AO),
                     )
-                    Log.d(TAG, "resolve $serverName -> code=${r.code} body=${r.text.take(300)}")
-                    val resolve = r.parsedSafe<PlayerResolveResponse>() ?: return@amap
+                ).parsedSafe<PlayerResolveResponse>() ?: return@amap
 
-                    val source = normalizeSourceServer(serverName)
-                    val name = standardSourceName(lang, serverName)
-                    when {
-                        resolve.type == "iframe" && !resolve.url.isNullOrBlank() -> {
-                            loadSourceNameExtractor(lang, resolve.url, url, subtitleCallback, callback)
-                        }
-                        resolve.type == "mp4" && !resolve.u.isNullOrBlank() -> {
-                            callback.invoke(
-                                newExtractorLink(source, name, resolve.u.absolute()) {
-                                    this.type = ExtractorLinkType.VIDEO
-                                    this.referer = url
-                                }
-                            )
-                        }
-                        !resolve.u.isNullOrBlank() -> {
-                            callback.invoke(
-                                newExtractorLink(
-                                    source,
-                                    name,
-                                    proxyUrl(resolve.u.absolute(), resolve.sig)
-                                ) {
-                                    this.type = ExtractorLinkType.M3U8
-                                    this.referer = url
-                                }
-                            )
-                        }
+                val source = normalizeSourceServer(serverName)
+                val name = standardSourceName(lang, serverName)
+                when {
+                    resolve.type == "iframe" && !resolve.url.isNullOrBlank() -> {
+                        loadSourceNameExtractor(lang, resolve.url, url, subtitleCallback, callback)
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Falló el servidor $serverName", e)
+                    resolve.type == "mp4" && !resolve.u.isNullOrBlank() -> {
+                        // /p.php?v=..&ps=.. answers 302 to the file host.
+                        callback.invoke(
+                            newExtractorLink(source, name, resolve.u.absolute()) {
+                                this.type = ExtractorLinkType.VIDEO
+                                this.referer = url
+                            }
+                        )
+                    }
+                    !resolve.u.isNullOrBlank() -> {
+                        callback.invoke(
+                            newExtractorLink(source, name, proxyUrl(resolve.u.absolute(), resolve.sig)) {
+                                this.type = ExtractorLinkType.M3U8
+                                this.referer = url
+                            }
+                        )
+                    }
                 }
             }
         }
