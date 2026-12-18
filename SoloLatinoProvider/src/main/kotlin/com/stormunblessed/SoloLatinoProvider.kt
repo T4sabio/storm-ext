@@ -79,6 +79,7 @@ class SoloLatinoProvider : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val doc = app.get(url).document
+        android.util.Log.d("SoloLatino", "URL=$url | title=${doc.title()} | cards=${doc.select("div.card").size}")
         val tvType = if (url.contains("/pelicula/")) TvType.Movie else TvType.TvSeries
 
         val posterEl = doc.selectFirst(".w-44")
