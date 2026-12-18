@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URLDecoder
+import android.util.Log
 
 
 class SoloLatinoProvider : MainAPI() {
@@ -79,52 +80,59 @@ class SoloLatinoProvider : MainAPI() {
     override suspend fun load(url: String): LoadResponse? {
         val doc = app.get(url).document
         val tvType = if (url.contains("/pelicula/")) TvType.Movie else TvType.TvSeries
-        val title = doc.selectFirst(".w-44")!!.attr("alt")
-        val poster = doc.selectFirst(".w-44")!!.attr("src")
-        val backimage = doc.selectFirst(".detail-hero__bg")?.attr("style")?.substringAfter("url('")?.substringBefore("');")
-        val description = doc.selectFirst("p.text-sm.leading-relaxed.max-w-2xl")!!.text()
+
+        val posterEl = doc.selectFirst(".w-44")
+        val title = posterEl?.attr("alt")?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("h1")?.text()?.takeIf { it.isNotBlank() }
+        if (title == null) {
+            Log.e("SoloLatino", "load: sin título. url=$url title=${doc.title()} html=${doc.html().take(800)}")
+            return null
+        }
+
+        val poster = posterEl?.attr("src")?.takeIf { it.isNotBlank() }
+            ?: doc.selectFirst("meta[property=og:image]")?.attr("content")
+        val backimage = doc.selectFirst(".detail-hero__bg")?.attr("style")
+            ?.substringAfter("url('", "")
+            ?.substringBefore("')")
+            ?.takeIf { it.isNotBlank() }
+        val description = doc.selectFirst("p.text-sm.leading-relaxed.max-w-2xl")?.text()
+            ?: doc.selectFirst("meta[property=og:description]")?.attr("content")
         val year = doc.selectFirst("div.flex.flex-wrap.items-center.text-sm span")?.text()?.toIntOrNull()
         val tags = doc.select("div.flex-1.min-w-0 a[href*=/genero/]").map { it.text() }
         val recommendations = doc.select("div[id*=scroll-related] div.card").mapNotNull { it.toSearchResult() }
-        val episodes = doc.select("div[data-season-panel]").flatMap {
-            val season = it.attr("data-season-panel").toIntOrNull()
-            it.select("a.ep-item").mapIndexed { idx, it ->
-                val url = it.attr("href").cleanHref()
-                val title = it.selectFirst("p.text-sm.font-semibold.text-white.leading-tight")?.text()
-                val img = it.selectFirst("img.ep-thumb")?.attr("src")
-                newEpisode(url){
-                        this.name = title
-                        this.season = season
-                        this.episode = idx+1
-                        this.posterUrl = img
-                    }
+        val episodes = doc.select("div[data-season-panel]").flatMap { panel ->
+            val season = panel.attr("data-season-panel").toIntOrNull()
+            panel.select("a.ep-item").mapIndexed { idx, ep ->
+                val epUrl = ep.attr("href").cleanHref() ?: ""
+                val epTitle = ep.selectFirst("p.text-sm.font-semibold.text-white.leading-tight")?.text()
+                val img = ep.selectFirst("img.ep-thumb")?.attr("src")
+                newEpisode(epUrl) {
+                    this.name = epTitle
+                    this.season = season
+                    this.episode = idx + 1
+                    this.posterUrl = img
+                }
             }
         }
 
         return when (tvType) {
-            TvType.TvSeries -> {
-                newTvSeriesLoadResponse(
-                    title,
-                    url, tvType, episodes,
-                ) {
-                    this.posterUrl = poster
-                    this.backgroundPosterUrl = backimage ?: poster
-                    this.plot = description
-                    this.tags = tags
-                    this.year = year
-                    this.recommendations = recommendations
-                }
+            TvType.TvSeries -> newTvSeriesLoadResponse(title, url, tvType, episodes) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backimage ?: poster
+                this.plot = description
+                this.tags = tags
+                this.year = year
+                this.recommendations = recommendations
             }
 
-            TvType.Movie -> {
-                newMovieLoadResponse(title, url, tvType, url) {
-                    this.posterUrl = poster
-                    this.backgroundPosterUrl = backimage ?: poster
-                    this.plot = description
-                    this.tags = tags
-                    this.year = year
-                    this.recommendations = recommendations
-                }
+            TvType.Movie -> newMovieLoadResponse(title, url, tvType, url) {
+                this.posterUrl = poster
+                this.backgroundPosterUrl = backimage ?: poster
+                this.plot = description
+                this.tags = tags
+                this.year = year
+                this.recommendations = recommendations
             }
 
             else -> null
