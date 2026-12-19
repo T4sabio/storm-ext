@@ -186,6 +186,79 @@ class SoloLatinoProvider : MainAPI() {
         }
     }
 
+    private fun parseServerSkewMs(dateHeader: String?): Long {
+        if (dateHeader.isNullOrBlank()) return 0L
+        return runCatching {
+            val sdf = java.text.SimpleDateFormat(
+                "EEE, dd MMM yyyy HH:mm:ss zzz",
+                java.util.Locale.US
+            ).apply {
+                timeZone = java.util.TimeZone.getTimeZone("GMT")
+            }
+            val serverMs = sdf.parse(dateHeader)?.time ?: return@runCatching 0L
+            serverMs - System.currentTimeMillis()
+        }.getOrDefault(0L)
+    }
+
+    private fun computeSlRender(token: String, clockOffsetMs: Long): String {
+        val minuteBucket = (System.currentTimeMillis() + clockOffsetMs) / 60_000L
+        val payload = "$token:$minuteBucket:sololatino_render_shield_2026"
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(payload.toByteArray(Charsets.UTF_8))
+        val hex = StringBuilder(16)
+        for (i in 0 until 8) {
+            val b = digest[i].toInt() and 0xff
+            if (b < 16) hex.append('0')
+            hex.append(b.toString(16))
+        }
+        return hex.toString()
+    }
+
+    private suspend fun dispatchResolvedLink(
+        groupLang: String,
+        serverName: String,
+        resolvedUrl: String,
+        resolvedType: String,
+        refererUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        val embedHeaders = mapOf(
+            "User-Agent" to browserUserAgent,
+            "Referer" to "$mainUrl/",
+        )
+        when {
+            resolvedType == "mp4" -> callback.invoke(
+                newExtractorLink(
+                    normalizeSourceServer(serverName),
+                    standardSourceName(groupLang, serverName),
+                    resolvedUrl
+                )
+            )
+            resolvedUrl.startsWith("https://embed69.org/") -> {
+                Embed69Extractor.load(resolvedUrl, refererUrl, subtitleCallback, callback)
+            }
+            resolvedUrl.startsWith("https://player.pelisserieshoy.com/") -> {
+                PelisserieshoyExtractor.load(resolvedUrl, subtitleCallback, callback)
+            }
+            resolvedUrl.startsWith("https://xupalace.org/video") -> {
+                val html = app.get(resolvedUrl, headers = embedHeaders).document.html()
+                val regex = """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
+                regex.findAll(html).map { it.groupValues[2] }.toList().amap {
+                    loadSourceNameExtractor(groupLang, it, refererUrl, subtitleCallback, callback)
+                }
+            }
+            else -> {
+                val iframeSrc = app.get(resolvedUrl, headers = embedHeaders)
+                    .document.selectFirst("iframe")?.attr("src")
+                Log.d("SoloLatino", "LINKS else iframe=$iframeSrc")
+                iframeSrc?.let {
+                    loadSourceNameExtractor(groupLang, it, refererUrl, subtitleCallback, callback)
+                }
+            }
+        }
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -194,10 +267,7 @@ class SoloLatinoProvider : MainAPI() {
     ): Boolean {
         val docRes = app.get(data, headers = browserHeaders)
         val doc = docRes.document
-        Log.d(
-            "SoloLatino",
-            "LINKS doc code=${docRes.code} url=$data | title=${doc.title()} | langGroups=${doc.select("div[data-lang-group]").size} | serverBtns=${doc.select("button.server-btn").size}"
-        )
+        var clockOffsetMs = parseServerSkewMs(docRes.headers["Date"])
 
         val langGroups: List<Pair<String, Elements>> = doc.select("div[data-lang-group]")
             .mapNotNull { group ->
@@ -208,31 +278,54 @@ class SoloLatinoProvider : MainAPI() {
             ?: listOf(lang to doc.select("button.server-btn"))
 
         val totalButtons = langGroups.sumOf { it.second.size }
-        if (totalButtons == 0) {
+        val lazyEmbedToken = doc.selectFirst("#player-frame[data-lazy-embed]")
+            ?.attr("data-lazy-embed")
+            ?.takeIf { it.isNotBlank() }
+
+        Log.d(
+            "SoloLatino",
+            "LINKS doc code=${docRes.code} url=$data | langGroups=${langGroups.size} | serverBtns=$totalButtons | lazyEmbed=${lazyEmbedToken != null} | skewMs=$clockOffsetMs"
+        )
+
+        if (totalButtons == 0 && lazyEmbedToken == null) {
             Log.d(
                 "SoloLatino",
-                "LINKS NO BUTTONS | iframes=${doc.select("iframe").map { it.attr("src") }} | dataAttrs=${doc.select("[data-player-token],[data-resolved-url],[data-url],[data-embed]").size}"
+                "LINKS NO BUTTONS | iframes=${doc.select("iframe").map { it.attr("src") }}"
             )
             return false
         }
 
-        val firstBtn = langGroups.firstOrNull()?.second?.firstOrNull()
-        Log.d("SoloLatino", "LINKS sampleBtn=${firstBtn?.outerHtml()?.take(400)}")
-
         val csrfMeta = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf { it.isNotBlank() }
-        val csrfCookies = runCatching {
-            val res = app.get(
-                "$mainUrl/sanctum/csrf-cookie",
-                headers = browserHeaders,
-                cookies = docRes.cookies
-            )
-            Log.d("SoloLatino", "LINKS csrf code=${res.code} keys=${res.cookies.keys}")
-            res.cookies
-        }.onFailure {
-            Log.e("SoloLatino", "LINKS csrf err: ${it.javaClass.simpleName}: ${it.message}")
-        }.getOrDefault(emptyMap())
+        val hasDocSession = docRes.cookies.containsKey("XSRF-TOKEN") &&
+            docRes.cookies.containsKey("sololatinonet-session")
 
-        val allCookies = docRes.cookies + csrfCookies
+        val allCookies = if (hasDocSession) {
+            docRes.cookies
+        } else {
+            val csrfHeaders = browserHeaders.toMutableMap().apply {
+                remove("Upgrade-Insecure-Requests")
+                remove("Sec-Fetch-User")
+                put("Accept", "application/json, text/plain, */*")
+                put("Referer", data)
+                put("Sec-Fetch-Dest", "empty")
+                put("Sec-Fetch-Mode", "cors")
+                put("Sec-Fetch-Site", "same-origin")
+            }
+            val csrfCookies = runCatching {
+                val res = app.get(
+                    "$mainUrl/sanctum/csrf-cookie",
+                    headers = csrfHeaders,
+                    cookies = docRes.cookies
+                )
+                res.headers["Date"]?.let { clockOffsetMs = parseServerSkewMs(it) }
+                Log.d("SoloLatino", "LINKS csrf code=${res.code} keys=${res.cookies.keys} skewMs=$clockOffsetMs")
+                res.cookies
+            }.onFailure {
+                Log.e("SoloLatino", "LINKS csrf err: ${it.javaClass.simpleName}: ${it.message}")
+            }.getOrDefault(emptyMap())
+            docRes.cookies + csrfCookies
+        }
+
         val xsrfToken = allCookies["XSRF-TOKEN"]?.let { raw ->
             try {
                 URLDecoder.decode(raw, "UTF-8")
@@ -241,26 +334,36 @@ class SoloLatinoProvider : MainAPI() {
             }
         }.orEmpty()
 
-        val postHeaders = browserHeaders.toMutableMap().apply {
+        val basePostHeaders = browserHeaders.toMutableMap().apply {
             remove("Upgrade-Insecure-Requests")
             remove("Sec-Fetch-User")
             put("Content-Type", "application/json")
             put("Accept", "application/json")
-            put("X-Requested-With", "XMLHttpRequest")
             put("Origin", mainUrl)
             put("Referer", data)
             put("Sec-Fetch-Dest", "empty")
             put("Sec-Fetch-Mode", "cors")
             put("Sec-Fetch-Site", "same-origin")
-            if (xsrfToken.isNotBlank()) put("X-XSRF-TOKEN", xsrfToken)
-            if (!csrfMeta.isNullOrBlank()) put("X-CSRF-TOKEN", csrfMeta)
-        }
+            if (xsrfToken.isNotBlank()) {
+                put("X-XSRF-TOKEN", xsrfToken)
+            } else if (!csrfMeta.isNullOrBlank()) {
+                put("X-CSRF-TOKEN", csrfMeta)
+            }
+        }.toMap()
 
         val emitted = java.util.concurrent.atomic.AtomicInteger(0)
         val trackedCallback: (ExtractorLink) -> Unit = { link ->
             emitted.incrementAndGet()
             Log.d("SoloLatino", "LINKS FOUND src=${link.source} name=${link.name} url=${link.url}")
             callback.invoke(link)
+        }
+
+        val currentOffsetMs = clockOffsetMs
+        fun normalizeUrl(raw: String): String? = when {
+            raw.startsWith("//") -> "https:$raw"
+            raw.startsWith("/") -> "$mainUrl$raw"
+            raw.startsWith("http") -> raw
+            else -> null
         }
 
         langGroups.forEach { (groupLang, buttons) ->
@@ -274,11 +377,7 @@ class SoloLatinoProvider : MainAPI() {
                     val resolvedType: String
 
                     if (directUrl != null) {
-                        resolvedUrl = when {
-                            directUrl.startsWith("//") -> "https:$directUrl"
-                            directUrl.startsWith("/") -> "$mainUrl$directUrl"
-                            else -> directUrl
-                        }
+                        resolvedUrl = normalizeUrl(directUrl) ?: return@runCatching
                         resolvedType = directType ?: "iframe"
                     } else {
                         val token = btn.attr("data-player-token")
@@ -286,66 +385,63 @@ class SoloLatinoProvider : MainAPI() {
                             Log.d("SoloLatino", "LINKS skip btn='$serverName': sin url ni token")
                             return@runCatching
                         }
+                        val slRender = computeSlRender(token, currentOffsetMs)
+                        val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
                         val postRes = app.post(
                             "$mainUrl/api/player-url",
-                            headers = postHeaders,
+                            headers = reqHeaders,
                             cookies = allCookies,
                             json = mapOf("t" to token)
                         )
                         Log.d(
                             "SoloLatino",
-                            "LINKS post code=${postRes.code} btn='$serverName' body=${postRes.text.take(400)}"
+                            "LINKS post code=${postRes.code} btn='$serverName' sl=$slRender body=${postRes.text.take(400)}"
                         )
                         val response = postRes.parsedSafe<PlayerResponse>() ?: return@runCatching
-                        resolvedUrl = when {
-                            response.url.startsWith("//") -> "https:${response.url}"
-                            response.url.startsWith("/") -> "$mainUrl${response.url}"
-                            response.url.startsWith("http") -> response.url
-                            else -> return@runCatching
-                        }
+                        resolvedUrl = normalizeUrl(response.url) ?: return@runCatching
                         resolvedType = response.type
                     }
 
                     Log.d("SoloLatino", "LINKS resolved lang=$groupLang btn='$serverName' type=$resolvedType url=$resolvedUrl")
-
-                    val embedHeaders = mapOf(
-                        "User-Agent" to browserUserAgent,
-                        "Referer" to "$mainUrl/",
+                    dispatchResolvedLink(
+                        groupLang,
+                        serverName,
+                        resolvedUrl,
+                        resolvedType,
+                        data,
+                        subtitleCallback,
+                        trackedCallback
                     )
-
-                    when {
-                        resolvedType == "mp4" -> trackedCallback.invoke(
-                            newExtractorLink(
-                                normalizeSourceServer(serverName),
-                                standardSourceName(groupLang, serverName),
-                                resolvedUrl
-                            )
-                        )
-                        resolvedUrl.startsWith("https://embed69.org/") -> {
-                            Embed69Extractor.load(resolvedUrl, data, subtitleCallback, trackedCallback)
-                        }
-                        resolvedUrl.startsWith("https://player.pelisserieshoy.com/") -> {
-                            PelisserieshoyExtractor.load(resolvedUrl, subtitleCallback, trackedCallback)
-                        }
-                        resolvedUrl.startsWith("https://xupalace.org/video") -> {
-                            val html = app.get(resolvedUrl, headers = embedHeaders).document.html()
-                            val regex = """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
-                            regex.findAll(html).map { it.groupValues[2] }.toList().amap {
-                                loadSourceNameExtractor(groupLang, it, data, subtitleCallback, trackedCallback)
-                            }
-                        }
-                        else -> {
-                            val iframeSrc = app.get(resolvedUrl, headers = embedHeaders)
-                                .document.selectFirst("iframe")?.attr("src")
-                            Log.d("SoloLatino", "LINKS else iframe=$iframeSrc")
-                            iframeSrc?.let {
-                                loadSourceNameExtractor(groupLang, it, data, subtitleCallback, trackedCallback)
-                            }
-                        }
-                    }
                 }.onFailure {
                     Log.e("SoloLatino", "LINKS err btn='${btn.text()}': ${it.javaClass.simpleName}: ${it.message}")
                 }
+            }
+        }
+
+        if (totalButtons == 0 && lazyEmbedToken != null) {
+            runCatching {
+                val slRender = computeSlRender(lazyEmbedToken, currentOffsetMs)
+                val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
+                val postRes = app.post(
+                    "$mainUrl/api/player-embed",
+                    headers = reqHeaders,
+                    cookies = allCookies,
+                    json = mapOf("t" to lazyEmbedToken)
+                )
+                Log.d("SoloLatino", "LINKS lazyEmbed code=${postRes.code} body=${postRes.text.take(400)}")
+                val response = postRes.parsedSafe<PlayerResponse>() ?: return@runCatching
+                val resolvedUrl = normalizeUrl(response.url) ?: return@runCatching
+                dispatchResolvedLink(
+                    lang,
+                    name,
+                    resolvedUrl,
+                    response.type,
+                    data,
+                    subtitleCallback,
+                    trackedCallback
+                )
+            }.onFailure {
+                Log.e("SoloLatino", "LINKS lazyEmbed err: ${it.javaClass.simpleName}: ${it.message}")
             }
         }
 
