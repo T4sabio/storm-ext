@@ -112,27 +112,17 @@ class SoloLatinoProvider : MainAPI() {
         }
     }
 
-    override val mainPage = mainPageOf(
-        // Principales (sin orden = populares por defecto)
-        buildCatalogPath("peliculas") to "Películas",
-        buildCatalogPath("peliculas", orden = SortOrder.RECIENTES) to "Películas (Recientes)",
-        buildCatalogPath("series") to "Series",
-        buildCatalogPath("animes") to "Animes",
-        buildCatalogPath("doramas") to "Doramas", // Confirma el slug exacto en la web
-        buildCatalogPath("peliculas", genero = "animacion", orden = SortOrder.POPULARIDAD) to "Cartoons",
-        // Plataformas
-        buildCatalogPath("red/netflix") to "Netflix",
-        buildCatalogPath("red/amazon-prime-video") to "Prime Video",
-        buildCatalogPath("red/hbo-max") to "HBO Max",
-        // Géneros (deja solo los que uses seguido para no hacer demasiadas peticiones a la vez)
-        buildCatalogPath("genero/accion") to "Acción",
-        // Ejemplo combinado:
-        // buildCatalogPath("peliculas", year = 2026, minNota = 7, orden = SortOrder.NOTA) to "Películas 2026 (+7)",
-    )
+    override val mainPage: List<MainPageData>
+        get() = SoloLatinoSectionStore.getEnabledMainPage()
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val separator = if (request.data.contains("?")) "&" else "?"
-        val url = "$mainUrl/${request.data}${separator}page=$page"
+        val baseTarget = when {
+            request.data.startsWith("http://", ignoreCase = true) ||
+                request.data.startsWith("https://", ignoreCase = true) -> request.data
+            else -> "$mainUrl/${request.data.trimStart('/')}"
+        }
+        val separator = if (baseTarget.contains("?")) "&" else "?"
+        val url = "$baseTarget${separator}page=$page"
         val res = app.get(url, headers = browserHeaders)
         val document = res.document
         val rawCards = document.select("div.card")

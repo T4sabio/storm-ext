@@ -7,7 +7,10 @@ import android.content.Context
 @CloudstreamPlugin
 class SoloLatinoProviderPlugin: Plugin() {
     override fun load(context: Context) {
-        // All providers should be added in this manner. Please don't edit the providers list directly.
+        SoloLatinoSectionStore.init(context)
         registerMainAPI(SoloLatinoProvider())
+        openSettings = { ctx ->
+            SoloLatinoSettingsDialog.show(ctx)
+        }
     }
 }
