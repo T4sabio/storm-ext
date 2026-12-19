@@ -223,9 +223,6 @@ object PelisserieshoyExtractor {
                     resolve.type == "mp4" && !resolve.u.isNullOrBlank() -> {
                         val streamUrl = resolve.u.absolute()
                         val streamHeaders = streamHeadersFor(url, isMp4 = true)
-                        if (streamUrl.contains("/p.php")) {
-                            probeStream("$serverName/$lang", streamUrl, streamHeaders, isMp4 = true)
-                        }
                         callback.invoke(
                             newExtractorLink(source, name, streamUrl) {
                                 this.type = ExtractorLinkType.VIDEO
@@ -237,9 +234,6 @@ object PelisserieshoyExtractor {
                     !resolve.u.isNullOrBlank() -> {
                         val streamUrl = proxyUrl(resolve.u.absolute(), resolve.sig)
                         val streamHeaders = streamHeadersFor(url, isMp4 = false)
-                        if (streamUrl.contains("/p.php")) {
-                            probeStream("$serverName/$lang", streamUrl, streamHeaders, isMp4 = false)
-                        }
                         callback.invoke(
                             newExtractorLink(source, name, streamUrl) {
                                 this.type = ExtractorLinkType.M3U8
@@ -267,39 +261,6 @@ object PelisserieshoyExtractor {
         "Sec-Fetch-Mode" to if (isMp4) "no-cors" else "cors",
         "Sec-Fetch-Site" to "same-origin",
     )
-
-    private suspend fun probeStream(
-        label: String,
-        streamUrl: String,
-        headers: Map<String, String>,
-        isMp4: Boolean
-    ) {
-        try {
-            val probeHeaders = if (isMp4) headers + ("Range" to "bytes=0-511") else headers
-            val res = app.get(streamUrl, headers = probeHeaders, allowRedirects = false)
-            val ct = res.headers["content-type"].orEmpty()
-            val loc = res.headers["location"].orEmpty()
-            val cl = res.headers["content-length"]?.toLongOrNull() ?: 0L
-            val textLike = ct.contains("text", ignoreCase = true) ||
-                ct.contains("mpegurl", ignoreCase = true) ||
-                ct.contains("json", ignoreCase = true) ||
-                ct.contains("html", ignoreCase = true) ||
-                ct.contains("xml", ignoreCase = true)
-            val shouldReadBody = (textLike || (res.code >= 400 && cl in 1..65536L)) && res.code != 206
-            val snippet = if (shouldReadBody) {
-                res.text.take(250).replace("\n", " ").replace("\r", "")
-            } else {
-                res.okhttpResponse.close()
-                "<binary>"
-            }
-            Log.d(
-                TAG,
-                "probe($label) -> code=${res.code} ct=$ct cl=$cl loc=$loc body=$snippet"
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "probe($label) error", e)
-        }
-    }
 }
 
 data class PlayerScanResponse(
