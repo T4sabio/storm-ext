@@ -216,8 +216,8 @@ class SoloLatinoProvider : MainAPI() {
             return false
         }
 
-        val firstBtn = langGroups.first().second.first()
-        Log.d("SoloLatino", "LINKS sampleBtn=${firstBtn.outerHtml().take(400)}")
+        val firstBtn = langGroups.firstOrNull()?.second?.firstOrNull()
+        Log.d("SoloLatino", "LINKS sampleBtn=${firstBtn?.outerHtml()?.take(400)}")
 
         val csrfMeta = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf { it.isNotBlank() }
         val csrfCookies = runCatching {
