@@ -14,12 +14,14 @@ import java.net.URLEncoder
  * Custom player for https://player.pelisserieshoy.com (SoloLatino's "Principal" server).
  *
  * Flow:
- *  1. GET /f/{id} with Referer https://sololatino.net/ and iframe headers -> player page (+ session cookies).
+ *  1. GET /f/{id} with Referer https://sololatino.net/ and iframe headers -> player page (+ cookies).
  *  2. Extract token `_t`, scrambled `rt` parts `_qk`, and content id `_qc`.
- *  3. rt = _qk[1]+_qk[3]+_qk[0]+_qk[2]; ao = https://sololatino.net.
- *  4. POST /s.php a=1     -> server list (grouped by language in langs_s).
- *  5. POST /s.php a=click -> unlock.
- *  6. POST /s.php a=2     -> {type,u|url} per server (tk = FNV-1a(rt+"|clk|"+qc)).
+ *  3. rt = _qk[1]+_qk[3]+_qk[0]+_qk[2]; tk = FNV-1a(rt+"|clk|"+qc); ao = https://sololatino.net.
+ *  4. POST /s.php a=click (+ ts=1, tk)       -> unlock scan.
+ *  5. POST /s.php a=1     (+ tk)             -> server list (grouped by language in langs_s).
+ *  6. For each server `v`:
+ *       a) POST /s.php a=click (+ v, ts=1, tk) -> unlock server.
+ *       b) POST /s.php a=2     (+ v, tk)       -> {type,u|url}.
  *
  * NOTE: app.post(data = ...) already URL-encodes the form, so values are sent RAW.
  */
@@ -31,7 +33,7 @@ object PelisserieshoyExtractor {
     private const val USER_AGENT =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
     private const val SEC_CH_UA =
-        """"Brave";v="159", "Not/A)Brand";v="8", "Chromium";v="159""""
+        "\"Brave\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""
 
     /** FNV-1a 32-bit, unsigned, hex without zero-padding — matches the player's _qh(). */
     private fun fnv1a(s: String): String {
@@ -90,10 +92,10 @@ object PelisserieshoyExtractor {
 
         val page = app.get(url, headers = iframeHeaders)
         val html = page.text
-        val pageCookies = page.cookies
+        var activeCookies = page.cookies
         Log.d(
             TAG,
-            "player page -> code=${page.code} finalUrl=${page.url} len=${html.length} cookies=${pageCookies.keys}"
+            "player page -> code=${page.code} finalUrl=${page.url} len=${html.length} cookies=${activeCookies.keys}"
         )
 
         // 2) Variables del JS (regex tolerantes a espacios y tipo de comillas)
@@ -110,6 +112,7 @@ object PelisserieshoyExtractor {
         }
         val qc = Regex("""_qc\s*=\s*["']([^"']*)["']""").find(html)?.groupValues?.get(1).orEmpty()
         val rt = qk[1] + qk[3] + qk[0] + qk[2]
+        val tk = fnv1a("$rt|clk|$qc")
 
         // /s.php es same-origin: cabeceras fetch iguales a las del navegador (sin X-Requested-With)
         val postHeaders = mapOf(
@@ -127,69 +130,39 @@ object PelisserieshoyExtractor {
         )
 
         // Valores en CRUDO: app.post ya codifica el formulario
-        fun form(a: String, tk: String = "", extra: Map<String, String> = emptyMap()) =
-            mapOf(
-                "a" to a,
-                "tok" to token,
-                "rt" to rt,
-                "tk" to tk,
-                "ao" to AO,
-            ) + extra
-        
-        val tk = fnv1a("$rt|clk|$qc")
+        fun form(a: String, v: String? = null, includeTs: Boolean = false): Map<String, String> =
+            linkedMapOf<String, String>().apply {
+                put("a", a)
+                put("tok", token)
+                if (v != null) put("v", v)
+                if (includeTs) put("ts", "1")
+                put("rt", rt)
+                put("tk", tk)
+                put("ao", AO)
+            }
 
-        // 3) a=click primero: el servidor ahora exige registrar el clic antes de listar (a=1)
-        val clickRes = app.post(
+        // 3) a=click inicial (con ts=1 y tk): habilita el listado de servidores
+        val initClickRes = app.post(
             "$MAIN_URL/s.php",
             headers = postHeaders,
-            cookies = pageCookies,
-            data = form("click")
+            cookies = activeCookies,
+            data = form("click", includeTs = true)
         )
-        Log.d(
-            TAG,
-            "click -> code=${clickRes.code} cookies=${clickRes.cookies.keys} body=${clickRes.text.take(200)}"
-        )
-        val afterClickCookies = pageCookies + clickRes.cookies
+        Log.d(TAG, "click(init) -> code=${initClickRes.code} body=${initClickRes.text.take(200)}")
+        activeCookies = activeCookies + initClickRes.cookies
 
-        // 4) a=1: lista de servidores
-        var scanRes = app.post(
+        // 4) a=1 (con tk): lista de servidores
+        val scanRes = app.post(
             "$MAIN_URL/s.php",
             headers = postHeaders,
-            cookies = afterClickCookies,
+            cookies = activeCookies,
             data = form("1")
         )
-        Log.d(
-            TAG,
-            "scan -> code=${scanRes.code} cookies=${scanRes.cookies.keys} body=${scanRes.text.take(500)}"
-        )
-
-        // Si a=1 también exige tk, reintenta una vez incluyéndolo
-        if (scanRes.code == 403) {
-            scanRes = app.post(
-                "$MAIN_URL/s.php",
-                headers = postHeaders,
-                cookies = afterClickCookies + scanRes.cookies,
-                data = form("1", tk)
-            )
-            Log.d(TAG, "scan(+tk) -> code=${scanRes.code} body=${scanRes.text.take(500)}")
-        }
-
-        if (scanRes.code != 200) {
-            val sIdx = html.indexOf("s.php")
-            val hint = if (sIdx >= 0) {
-                html.substring(
-                    (sIdx - 200).coerceAtLeast(0),
-                    (sIdx + 500).coerceAtMost(html.length)
-                ).replace("\n", " ")
-            } else {
-                "no s.php en html"
-            }
-            Log.e(TAG, "scan falló; hint=$hint")
-            return
-        }
+        Log.d(TAG, "scan -> code=${scanRes.code} body=${scanRes.text.take(500)}")
+        activeCookies = activeCookies + scanRes.cookies
+        if (scanRes.code != 200) return
 
         val scan = scanRes.parsedSafe<PlayerScanResponse>() ?: return
-        val activeCookies = afterClickCookies + scanRes.cookies
 
         // Agrupa por idioma; si no hay langs_s, usa un solo grupo "LAT"
         val langServers: List<Pair<String, List<Pair<String, String>>>> =
@@ -202,49 +175,74 @@ object PelisserieshoyExtractor {
                 )
         Log.d(TAG, "servidores: $langServers")
 
-        // 5) a=2: resolver cada servidor
-        langServers.forEach { (lang, servers) ->
-            servers.amap { (serverName, serverId) ->
+        // 5) Secuencial contra /s.php: a=click(v, ts=1) -> a=2(v) para evitar colisiones de estado
+        val resolved = mutableListOf<Triple<String, String, PlayerResolveResponse>>()
+        for ((lang, servers) in langServers) {
+            for ((serverName, serverId) in servers) {
                 try {
+                    val srvClickRes = app.post(
+                        "$MAIN_URL/s.php",
+                        headers = postHeaders,
+                        cookies = activeCookies,
+                        data = form("click", v = serverId, includeTs = true)
+                    )
+                    Log.d(
+                        TAG,
+                        "click($serverName/$lang) -> code=${srvClickRes.code} body=${srvClickRes.text.take(200)}"
+                    )
+                    activeCookies = activeCookies + srvClickRes.cookies
+
                     val r = app.post(
                         "$MAIN_URL/s.php",
                         headers = postHeaders,
                         cookies = activeCookies,
-                        data = form("2", tk, mapOf("v" to serverId))
+                        data = form("2", v = serverId)
                     )
-                    Log.d(TAG, "resolve $serverName -> code=${r.code} body=${r.text.take(300)}")
-                    val resolve = r.parsedSafe<PlayerResolveResponse>() ?: return@amap
-
-                    val source = normalizeSourceServer(serverName)
-                    val name = standardSourceName(lang, serverName)
-                    when {
-                        resolve.type == "iframe" && !resolve.url.isNullOrBlank() -> {
-                            loadSourceNameExtractor(lang, resolve.url, url, subtitleCallback, callback)
-                        }
-                        resolve.type == "mp4" && !resolve.u.isNullOrBlank() -> {
-                            callback.invoke(
-                                newExtractorLink(source, name, resolve.u.absolute()) {
-                                    this.type = ExtractorLinkType.VIDEO
-                                    this.referer = url
-                                }
-                            )
-                        }
-                        !resolve.u.isNullOrBlank() -> {
-                            callback.invoke(
-                                newExtractorLink(
-                                    source,
-                                    name,
-                                    proxyUrl(resolve.u.absolute(), resolve.sig)
-                                ) {
-                                    this.type = ExtractorLinkType.M3U8
-                                    this.referer = url
-                                }
-                            )
-                        }
-                    }
+                    Log.d(
+                        TAG,
+                        "resolve($serverName/$lang) -> code=${r.code} body=${r.text.take(300)}"
+                    )
+                    if (r.code != 200) continue
+                    val data = r.parsedSafe<PlayerResolveResponse>() ?: continue
+                    resolved.add(Triple(lang, serverName, data))
                 } catch (e: Exception) {
-                    Log.e(TAG, "Falló el servidor $serverName", e)
+                    Log.e(TAG, "Falló la resolución de $serverName/$lang", e)
                 }
+            }
+        }
+
+        // 6) Extracción en paralelo de los enlaces ya resueltos
+        resolved.amap { (lang, serverName, resolve) ->
+            try {
+                val source = normalizeSourceServer(serverName)
+                val name = standardSourceName(lang, serverName)
+                when {
+                    resolve.type == "iframe" && !resolve.url.isNullOrBlank() -> {
+                        loadSourceNameExtractor(lang, resolve.url, url, subtitleCallback, callback)
+                    }
+                    resolve.type == "mp4" && !resolve.u.isNullOrBlank() -> {
+                        callback.invoke(
+                            newExtractorLink(source, name, resolve.u.absolute()) {
+                                this.type = ExtractorLinkType.VIDEO
+                                this.referer = url
+                            }
+                        )
+                    }
+                    !resolve.u.isNullOrBlank() -> {
+                        callback.invoke(
+                            newExtractorLink(
+                                source,
+                                name,
+                                proxyUrl(resolve.u.absolute(), resolve.sig)
+                            ) {
+                                this.type = ExtractorLinkType.M3U8
+                                this.referer = url
+                            }
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
             }
         }
     }
