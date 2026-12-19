@@ -14,7 +14,7 @@ import java.net.URLEncoder
  * Custom player for https://player.pelisserieshoy.com (SoloLatino's "Principal" server).
  *
  * Flow:
- *  1. GET /f/{id} with Referer https://sololatino.net/ -> player page (+ session cookies).
+ *  1. GET /f/{id} with Referer https://sololatino.net/ and iframe headers -> player page (+ session cookies).
  *  2. Extract token `_t`, scrambled `rt` parts `_qk`, and content id `_qc`.
  *  3. rt = _qk[1]+_qk[3]+_qk[0]+_qk[2]; ao = https://sololatino.net.
  *  4. POST /s.php a=1     -> server list (grouped by language in langs_s).
@@ -28,6 +28,10 @@ object PelisserieshoyExtractor {
     private const val MAIN_URL = "https://player.pelisserieshoy.com"
     private const val REFERER = "https://sololatino.net/"
     private const val AO = "https://sololatino.net"
+    private const val USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    private const val SEC_CH_UA =
+        """"Brave";v="159", "Not/A)Brand";v="8", "Chromium";v="159""""
 
     /** FNV-1a 32-bit, unsigned, hex without zero-padding — matches the player's _qh(). */
     private fun fnv1a(s: String): String {
@@ -69,16 +73,33 @@ object PelisserieshoyExtractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // 1) Página del player (raw text + cookies de sesión)
-        val page = app.get(url, headers = mapOf("Referer" to REFERER))
+        // 1) Página del player simulando carga dentro del <iframe> de SoloLatino
+        val iframeHeaders = mapOf(
+            "User-Agent" to USER_AGENT,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            "Accept-Language" to "es-ES,es;q=0.6",
+            "Referer" to REFERER,
+            "Upgrade-Insecure-Requests" to "1",
+            "Sec-CH-UA" to SEC_CH_UA,
+            "Sec-CH-UA-Mobile" to "?0",
+            "Sec-CH-UA-Platform" to "\"Windows\"",
+            "Sec-Fetch-Dest" to "iframe",
+            "Sec-Fetch-Mode" to "navigate",
+            "Sec-Fetch-Site" to "cross-site",
+        )
+
+        val page = app.get(url, headers = iframeHeaders)
         val html = page.text
-        val cookies = page.cookies
-        Log.d(TAG, "player page -> code=${page.code} len=${html.length} cookies=${cookies.keys}")
+        val pageCookies = page.cookies
+        Log.d(
+            TAG,
+            "player page -> code=${page.code} finalUrl=${page.url} len=${html.length} cookies=${pageCookies.keys}"
+        )
 
         // 2) Variables del JS (regex tolerantes a espacios y tipo de comillas)
         val token = Regex("""_t\s*=\s*['"]([a-f0-9]+)['"]""").find(html)?.groupValues?.get(1)
         if (token == null) {
-            Log.e(TAG, "No se encontró _t. html[0..500]=${html.take(500)}")
+            Log.e(TAG, "No se encontró _t. finalUrl=${page.url} html[0..500]=${html.take(500)}")
             return
         }
         val qk = Regex("""_qk\s*=\s*\[([^\]]*)\]""").find(html)?.groupValues?.get(1)
@@ -90,11 +111,19 @@ object PelisserieshoyExtractor {
         val qc = Regex("""_qc\s*=\s*["']([^"']*)["']""").find(html)?.groupValues?.get(1).orEmpty()
         val rt = qk[1] + qk[3] + qk[0] + qk[2]
 
-        // /s.php es same-origin: el Referer debe ser la página del player
+        // /s.php es same-origin: cabeceras fetch iguales a las del navegador (sin X-Requested-With)
         val postHeaders = mapOf(
-            "Referer" to url,
+            "User-Agent" to USER_AGENT,
+            "Accept" to "*/*",
+            "Accept-Language" to "es-ES,es;q=0.6",
             "Origin" to MAIN_URL,
-            "X-Requested-With" to "XMLHttpRequest",
+            "Referer" to url,
+            "Sec-CH-UA" to SEC_CH_UA,
+            "Sec-CH-UA-Mobile" to "?0",
+            "Sec-CH-UA-Platform" to "\"Windows\"",
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "same-origin",
         )
 
         // Valores en CRUDO: app.post ya codifica el formulario
@@ -111,20 +140,22 @@ object PelisserieshoyExtractor {
         val scanRes = app.post(
             "$MAIN_URL/s.php",
             headers = postHeaders,
-            cookies = cookies,
+            cookies = pageCookies,
             data = form("1")
         )
         Log.d(TAG, "scan -> code=${scanRes.code} body=${scanRes.text.take(500)}")
         val scan = scanRes.parsedSafe<PlayerScanResponse>() ?: return
+        val afterScanCookies = pageCookies + scanRes.cookies
 
         // 4) a=click: desbloquea los streams
         val clickRes = app.post(
             "$MAIN_URL/s.php",
             headers = postHeaders,
-            cookies = cookies,
+            cookies = afterScanCookies,
             data = form("click")
         )
         Log.d(TAG, "click -> code=${clickRes.code} body=${clickRes.text.take(200)}")
+        val activeCookies = afterScanCookies + clickRes.cookies
 
         val tk = fnv1a("$rt|clk|$qc")
 
@@ -146,7 +177,7 @@ object PelisserieshoyExtractor {
                     val r = app.post(
                         "$MAIN_URL/s.php",
                         headers = postHeaders,
-                        cookies = cookies,
+                        cookies = activeCookies,
                         data = form("2", tk, mapOf("v" to serverId))
                     )
                     Log.d(TAG, "resolve $serverName -> code=${r.code} body=${r.text.take(300)}")
