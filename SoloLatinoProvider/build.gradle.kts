@@ -24,5 +24,5 @@ cloudstream {
         "Cartoon",
     )
 
-    iconUrl = "https://sololatino.net/wp-content/uploads/2020/10/cropped-logo-final-192x192.png"
+    iconUrl = "https://raw.githubusercontent.com/T4sabio/storm-ext/master/assets/SoloLatino/iconSololatino.png"
 }
