@@ -135,29 +135,61 @@ object PelisserieshoyExtractor {
                 "tk" to tk,
                 "ao" to AO,
             ) + extra
+        
+        val tk = fnv1a("$rt|clk|$qc")
 
-        // 3) a=1: lista de servidores
-        val scanRes = app.post(
-            "$MAIN_URL/s.php",
-            headers = postHeaders,
-            cookies = pageCookies,
-            data = form("1")
-        )
-        Log.d(TAG, "scan -> code=${scanRes.code} body=${scanRes.text.take(500)}")
-        val scan = scanRes.parsedSafe<PlayerScanResponse>() ?: return
-        val afterScanCookies = pageCookies + scanRes.cookies
-
-        // 4) a=click: desbloquea los streams
+        // 3) a=click primero: el servidor ahora exige registrar el clic antes de listar (a=1)
         val clickRes = app.post(
             "$MAIN_URL/s.php",
             headers = postHeaders,
-            cookies = afterScanCookies,
+            cookies = pageCookies,
             data = form("click")
         )
-        Log.d(TAG, "click -> code=${clickRes.code} body=${clickRes.text.take(200)}")
-        val activeCookies = afterScanCookies + clickRes.cookies
+        Log.d(
+            TAG,
+            "click -> code=${clickRes.code} cookies=${clickRes.cookies.keys} body=${clickRes.text.take(200)}"
+        )
+        val afterClickCookies = pageCookies + clickRes.cookies
 
-        val tk = fnv1a("$rt|clk|$qc")
+        // 4) a=1: lista de servidores
+        var scanRes = app.post(
+            "$MAIN_URL/s.php",
+            headers = postHeaders,
+            cookies = afterClickCookies,
+            data = form("1")
+        )
+        Log.d(
+            TAG,
+            "scan -> code=${scanRes.code} cookies=${scanRes.cookies.keys} body=${scanRes.text.take(500)}"
+        )
+
+        // Si a=1 también exige tk, reintenta una vez incluyéndolo
+        if (scanRes.code == 403) {
+            scanRes = app.post(
+                "$MAIN_URL/s.php",
+                headers = postHeaders,
+                cookies = afterClickCookies + scanRes.cookies,
+                data = form("1", tk)
+            )
+            Log.d(TAG, "scan(+tk) -> code=${scanRes.code} body=${scanRes.text.take(500)}")
+        }
+
+        if (scanRes.code != 200) {
+            val sIdx = html.indexOf("s.php")
+            val hint = if (sIdx >= 0) {
+                html.substring(
+                    (sIdx - 200).coerceAtLeast(0),
+                    (sIdx + 500).coerceAtMost(html.length)
+                ).replace("\n", " ")
+            } else {
+                "no s.php en html"
+            }
+            Log.e(TAG, "scan falló; hint=$hint")
+            return
+        }
+
+        val scan = scanRes.parsedSafe<PlayerScanResponse>() ?: return
+        val activeCookies = afterClickCookies + scanRes.cookies
 
         // Agrupa por idioma; si no hay langs_s, usa un solo grupo "LAT"
         val langServers: List<Pair<String, List<Pair<String, String>>>> =
