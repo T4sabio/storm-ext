@@ -116,11 +116,12 @@ class SoloLatinoProvider : MainAPI() {
         get() = SoloLatinoSectionStore.getEnabledMainPage()
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val baseTarget = when {
+        val rawTarget = when {
             request.data.startsWith("http://", ignoreCase = true) ||
                 request.data.startsWith("https://", ignoreCase = true) -> request.data
             else -> "$mainUrl/${request.data.trimStart('/')}"
         }
+        val baseTarget = SoloLatinoSectionStore.applyFilters(rawTarget)
         val separator = if (baseTarget.contains("?")) "&" else "?"
         val url = "$baseTarget${separator}page=$page"
         val res = app.get(url, headers = browserHeaders)
