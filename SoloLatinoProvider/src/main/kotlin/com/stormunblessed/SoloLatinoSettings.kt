@@ -18,7 +18,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.core.content.ContextCompat
 import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.mainPageOf
 import org.json.JSONArray
@@ -453,11 +452,18 @@ object SoloLatinoSettingsDialog {
             context.resources.displayMetrics
         ).toInt()
 
+    @Suppress("DEPRECATION")
     private fun resolveColor(context: Context, attr: Int, fallback: Int): Int {
         val tv = TypedValue()
         return if (context.theme.resolveAttribute(attr, tv, true)) {
             if (tv.resourceId != 0) {
-                runCatching { ContextCompat.getColor(context, tv.resourceId) }.getOrDefault(tv.data)
+                runCatching {
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
+                        context.getColor(tv.resourceId)
+                    } else {
+                        context.resources.getColor(tv.resourceId)
+                    }
+                }.getOrDefault(fallback)
             } else {
                 tv.data
             }
