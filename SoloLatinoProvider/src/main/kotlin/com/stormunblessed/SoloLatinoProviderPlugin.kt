@@ -12,7 +12,7 @@ class SoloLatinoProviderPlugin: Plugin() {
         registerMainAPI(provider)
         openSettings = { ctx ->
             SoloLatinoSettingsDialog.show(ctx) {
-                provider.fetchGenresFromServer()
+                provider.fetchMetadataFromServer()
             }
         }
     }

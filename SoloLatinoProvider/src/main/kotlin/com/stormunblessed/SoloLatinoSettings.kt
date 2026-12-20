@@ -51,6 +51,16 @@ data class GenreOption(
     val label: String,
 )
 
+data class PlatformOption(
+    val name: String,
+    val url: String,
+)
+
+data class MetadataSyncResult(
+    val genres: List<GenreOption> = emptyList(),
+    val platforms: List<PlatformOption> = emptyList(),
+)
+
 data class SoloLatinoFilters(
     val enabled: Boolean = false,
     val genero: String = "",
@@ -66,17 +76,21 @@ object SoloLatinoSectionStore {
     private const val KEY_GENRES = "cached_genres_v1"
     private const val KEY_GENRES_INITIAL_SYNCED = "genres_initial_synced_v1"
     private const val KEY_GENRES_UPDATED_AT = "genres_updated_at_v1"
-    private const val KEY_GENRES_MANUAL_DATE = "genres_manual_date_v1"
-    private const val KEY_GENRES_MANUAL_COUNT = "genres_manual_count_v1"
+    private const val KEY_PLATFORMS = "cached_platforms_v1"
+    private const val KEY_PLATFORMS_INITIAL_SYNCED = "platforms_initial_synced_v1"
+    private const val KEY_PLATFORMS_UPDATED_AT = "platforms_updated_at_v1"
+    private const val KEY_METADATA_MANUAL_DATE = "metadata_manual_date_v1"
+    private const val KEY_METADATA_MANUAL_COUNT = "metadata_manual_count_v1"
     private const val MIN_REAL_GENRES = 3
+    private const val MIN_REAL_PLATFORMS = 2
 
-    const val MAX_MANUAL_GENRE_UPDATES_PER_DAY = 2
+    const val MAX_MANUAL_METADATA_UPDATES_PER_DAY = 2
 
     @Volatile
     private var prefs: SharedPreferences? = null
 
     @Volatile
-    var isFetchingGenres: Boolean = false
+    var isFetchingMetadata: Boolean = false
 
     val sortOptions: List<Pair<String, String>> = listOf(
         "popular" to "popular (Más popular)",
@@ -110,6 +124,21 @@ object SoloLatinoSectionStore {
         GenreOption("western", "Western"),
     )
 
+    val defaultPlatforms: List<PlatformOption> = listOf(
+        PlatformOption("Netflix", "red/netflix"),
+        PlatformOption("Amazon Prime Video", "red/amazon-prime-video"),
+        PlatformOption("Tokyo Mx", "red/tokyo-mx"),
+        PlatformOption("Disney+", "red/disney"),
+        PlatformOption("Apple TV+", "red/apple-tv"),
+        PlatformOption("Tv Tokyo", "red/tv-tokyo"),
+        PlatformOption("Hulu", "red/hulu"),
+        PlatformOption("At-X", "red/at-x"),
+        PlatformOption("HBO Max", "red/hbo-max"),
+        PlatformOption("HBO", "red/hbo"),
+        PlatformOption("Bs11", "red/bs11"),
+        PlatformOption("Nbc", "red/nbc"),
+    )
+
     val defaultFilters: SoloLatinoFilters = SoloLatinoFilters()
 
     val defaultSections: List<SectionItem> = listOf(
@@ -118,9 +147,8 @@ object SoloLatinoSectionStore {
         SectionItem("Animes", "animes", enabled = true),
         SectionItem("Doramas", "doramas", enabled = true),
         SectionItem("Netflix", "red/netflix", enabled = false),
-        SectionItem("Prime Video", "red/amazon-prime-video", enabled = false),
+        SectionItem("Amazon Prime Video", "red/amazon-prime-video", enabled = false),
         SectionItem("HBO Max", "red/hbo-max", enabled = false),
-        SectionItem("Acción", "genero/accion", enabled = false),
     )
 
     fun init(context: Context) {
@@ -198,6 +226,8 @@ object SoloLatinoSectionStore {
         }
         prefs?.edit()?.putString(KEY_FILTERS, obj.toString())?.commit()
     }
+
+    // --- Géneros ---
 
     fun getGenres(): List<GenreOption> {
         val raw = prefs?.getString(KEY_GENRES, null).orEmpty()
@@ -282,10 +312,6 @@ object SoloLatinoSectionStore {
         return true
     }
 
-    /**
-     * Aprovecha el HTML que ya descarga getMainPage (0 peticiones extra).
-     * Solo guarda una vez hasta que el usuario pulse "Actualizar géneros".
-     */
     @Synchronized
     fun trySaveGenresFromDocument(document: Document): Boolean {
         if (isInitialGenresSynced()) return false
@@ -300,26 +326,125 @@ object SoloLatinoSectionStore {
         return saved
     }
 
+    // --- Plataformas ---
+
+    fun getPlatforms(): List<PlatformOption> {
+        val raw = prefs?.getString(KEY_PLATFORMS, null).orEmpty()
+        if (raw.isBlank()) return defaultPlatforms
+
+        return runCatching {
+            val arr = JSONArray(raw)
+            val parsed = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val name = obj.optString("name", "").trim()
+                    val url = normalizeUrl(obj.optString("url", ""))
+                    if (name.isNotBlank() && url.isNotBlank()) {
+                        add(PlatformOption(name, url))
+                    }
+                }
+            }.distinctBy { it.url.lowercase() }
+            if (parsed.size >= MIN_REAL_PLATFORMS) parsed else defaultPlatforms
+        }.getOrDefault(defaultPlatforms)
+    }
+
+    fun getPlatformsUpdatedAt(): String =
+        prefs?.getString(KEY_PLATFORMS_UPDATED_AT, "").orEmpty()
+
+    fun isInitialPlatformsSynced(): Boolean =
+        prefs?.getBoolean(KEY_PLATFORMS_INITIAL_SYNCED, false) ?: false
+
+    fun parsePlatformsFromDocument(document: Document): List<PlatformOption> {
+        val candidates = document.select("a[href*='/red/']:has(img.platform-logo)")
+            .ifEmpty { document.select("div.grid a[href*='/red/']") }
+            .ifEmpty { document.select("a[href*='/red/']") }
+        if (candidates.isEmpty()) return emptyList()
+
+        val seen = LinkedHashMap<String, PlatformOption>()
+        candidates.forEach { link ->
+            val rawHref = link.attr("href").trim()
+            if (rawHref.isBlank()) return@forEach
+            val normalized = normalizeUrl(rawHref)
+            val isPlatformPath = normalized.startsWith("red/", ignoreCase = true) ||
+                normalized.contains("/red/", ignoreCase = true)
+            if (!isPlatformPath) return@forEach
+
+            val rawName = link.selectFirst("span")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: link.selectFirst("img")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
+                ?: link.text().trim()
+            if (rawName.isBlank()) return@forEach
+
+            val key = normalized.lowercase()
+            if (!seen.containsKey(key)) {
+                seen[key] = PlatformOption(name = rawName, url = normalized)
+            }
+        }
+        return seen.values.toList()
+    }
+
+    fun savePlatforms(platforms: List<PlatformOption>, markInitialSynced: Boolean = true): Boolean {
+        val clean = platforms
+            .mapNotNull { p ->
+                val name = p.name.trim()
+                val url = normalizeUrl(p.url)
+                if (name.isBlank() || url.isBlank()) null else PlatformOption(name, url)
+            }
+            .distinctBy { it.url.lowercase() }
+        if (clean.size < MIN_REAL_PLATFORMS) return false
+
+        val arr = JSONArray()
+        clean.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("name", p.name)
+                    put("url", p.url)
+                }
+            )
+        }
+        val editor = prefs?.edit() ?: return false
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        editor.putString(KEY_PLATFORMS, arr.toString())
+        editor.putString(KEY_PLATFORMS_UPDATED_AT, stamp)
+        if (markInitialSynced) {
+            editor.putBoolean(KEY_PLATFORMS_INITIAL_SYNCED, true)
+        }
+        editor.commit()
+        return true
+    }
+
+    @Synchronized
+    fun trySavePlatformsFromDocument(document: Document): Boolean {
+        if (isInitialPlatformsSynced()) return false
+        val parsed = parsePlatformsFromDocument(document)
+        val saved = savePlatforms(parsed, markInitialSynced = true)
+        if (saved) {
+            Log.d("SoloLatino", "PLATFORMS initial sync ok: ${parsed.size} plataformas")
+        }
+        return saved
+    }
+
+    // --- Límite diario compartido (géneros + plataformas en 1 petición) ---
+
     private fun todayKey(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
-    fun getRemainingManualGenreUpdates(): Int {
-        val p = prefs ?: return MAX_MANUAL_GENRE_UPDATES_PER_DAY
-        val storedDate = p.getString(KEY_GENRES_MANUAL_DATE, "").orEmpty()
-        if (storedDate != todayKey()) return MAX_MANUAL_GENRE_UPDATES_PER_DAY
-        val used = p.getInt(KEY_GENRES_MANUAL_COUNT, 0).coerceAtLeast(0)
-        return (MAX_MANUAL_GENRE_UPDATES_PER_DAY - used).coerceAtLeast(0)
+    fun getRemainingManualMetadataUpdates(): Int {
+        val p = prefs ?: return MAX_MANUAL_METADATA_UPDATES_PER_DAY
+        val storedDate = p.getString(KEY_METADATA_MANUAL_DATE, "").orEmpty()
+        if (storedDate != todayKey()) return MAX_MANUAL_METADATA_UPDATES_PER_DAY
+        val used = p.getInt(KEY_METADATA_MANUAL_COUNT, 0).coerceAtLeast(0)
+        return (MAX_MANUAL_METADATA_UPDATES_PER_DAY - used).coerceAtLeast(0)
     }
 
-    fun consumeManualGenreUpdate(): Boolean {
+    fun consumeManualMetadataUpdate(): Boolean {
         val p = prefs ?: return false
         val today = todayKey()
-        val storedDate = p.getString(KEY_GENRES_MANUAL_DATE, "").orEmpty()
-        val used = if (storedDate == today) p.getInt(KEY_GENRES_MANUAL_COUNT, 0).coerceAtLeast(0) else 0
-        if (used >= MAX_MANUAL_GENRE_UPDATES_PER_DAY) return false
+        val storedDate = p.getString(KEY_METADATA_MANUAL_DATE, "").orEmpty()
+        val used = if (storedDate == today) p.getInt(KEY_METADATA_MANUAL_COUNT, 0).coerceAtLeast(0) else 0
+        if (used >= MAX_MANUAL_METADATA_UPDATES_PER_DAY) return false
         p.edit()
-            .putString(KEY_GENRES_MANUAL_DATE, today)
-            .putInt(KEY_GENRES_MANUAL_COUNT, used + 1)
+            .putString(KEY_METADATA_MANUAL_DATE, today)
+            .putInt(KEY_METADATA_MANUAL_COUNT, used + 1)
             .commit()
         return true
     }
@@ -444,7 +569,7 @@ object SoloLatinoSectionStore {
 object SoloLatinoSettingsDialog {
     fun show(
         context: Context,
-        fetchGenres: (suspend () -> List<GenreOption>?)? = null,
+        fetchMetadata: (suspend () -> MetadataSyncResult?)? = null,
     ) {
         SoloLatinoSectionStore.init(context)
 
@@ -477,11 +602,11 @@ object SoloLatinoSettingsDialog {
         }
 
         val sectionsBtn = Button(context).apply {
-            text = "Apartados (ordenar, ocultar y URLs)"
+            text = "Apartados (ordenar, ocultar y plataformas)"
             isAllCaps = false
             setTextColor(textPrimary)
             setOnClickListener {
-                showSectionsDialog(context) { refreshSummaries() }
+                showSectionsDialog(context, fetchMetadata) { refreshSummaries() }
             }
         }
 
@@ -490,7 +615,7 @@ object SoloLatinoSettingsDialog {
             isAllCaps = false
             setTextColor(textPrimary)
             setOnClickListener {
-                showFiltersDialog(context, fetchGenres) { refreshSummaries() }
+                showFiltersDialog(context, fetchMetadata) { refreshSummaries() }
             }
         }
 
@@ -508,9 +633,84 @@ object SoloLatinoSettingsDialog {
             .show()
     }
 
+    private fun runManualMetadataSync(
+        context: Context,
+        fetchMetadata: (suspend () -> MetadataSyncResult?)?,
+        isDialogShowing: () -> Boolean,
+        setLoading: (Boolean) -> Unit,
+        onComplete: (savedGenres: Boolean, savedPlatforms: Boolean, result: MetadataSyncResult?) -> Unit,
+    ) {
+        val loader = fetchMetadata ?: return
+        if (SoloLatinoSectionStore.isFetchingMetadata) {
+            Toast.makeText(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!SoloLatinoSectionStore.consumeManualMetadataUpdate()) {
+            setLoading(false)
+            Toast.makeText(
+                context,
+                "Límite diario alcanzado (${SoloLatinoSectionStore.MAX_MANUAL_METADATA_UPDATES_PER_DAY}/${SoloLatinoSectionStore.MAX_MANUAL_METADATA_UPDATES_PER_DAY}). Intenta mañana.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        SoloLatinoSectionStore.isFetchingMetadata = true
+        setLoading(true)
+        val mainHandler = Handler(Looper.getMainLooper())
+
+        CoroutineScope(Dispatchers.IO).launch {
+            val fetched = try {
+                loader()
+            } catch (e: Exception) {
+                Log.e("SoloLatino", "METADATA refresh err", e)
+                null
+            } finally {
+                SoloLatinoSectionStore.isFetchingMetadata = false
+            }
+            val savedGenres = if (fetched != null && fetched.genres.isNotEmpty()) {
+                SoloLatinoSectionStore.saveGenres(fetched.genres, markInitialSynced = true)
+            } else {
+                false
+            }
+            val savedPlatforms = if (fetched != null && fetched.platforms.isNotEmpty()) {
+                SoloLatinoSectionStore.savePlatforms(fetched.platforms, markInitialSynced = true)
+            } else {
+                false
+            }
+            mainHandler.post {
+                if (!isDialogShowing()) return@post
+                setLoading(false)
+                onComplete(savedGenres, savedPlatforms, fetched)
+            }
+        }
+    }
+
+    private fun configureRefreshButton(
+        btn: Button,
+        hasLoader: Boolean,
+        loading: Boolean,
+    ) {
+        if (loading) {
+            btn.text = "Actualizando..."
+            btn.isEnabled = false
+            btn.alpha = 0.6f
+            return
+        }
+        val remaining = SoloLatinoSectionStore.getRemainingManualMetadataUpdates()
+        val canRun = hasLoader && remaining > 0
+        btn.text = if (!hasLoader) {
+            "Actualizar desde la web (no disponible)"
+        } else {
+            "Actualizar géneros y plataformas ($remaining/${SoloLatinoSectionStore.MAX_MANUAL_METADATA_UPDATES_PER_DAY} hoy)"
+        }
+        btn.isEnabled = canRun
+        btn.alpha = if (canRun) 1f else 0.5f
+    }
+
     private fun showFiltersDialog(
         context: Context,
-        fetchGenres: (suspend () -> List<GenreOption>?)?,
+        fetchMetadata: (suspend () -> MetadataSyncResult?)?,
         onSaved: () -> Unit,
     ) {
         val current = SoloLatinoSectionStore.getFilters()
@@ -567,27 +767,9 @@ object SoloLatinoSettingsDialog {
             }
         }
 
-        val refreshGenresBtn = Button(context).apply {
+        val refreshBtn = Button(context).apply {
             isAllCaps = false
             setTextColor(textPrimary)
-        }
-
-        fun updateRefreshButtonState(loading: Boolean = false) {
-            if (loading) {
-                refreshGenresBtn.text = "Actualizando..."
-                refreshGenresBtn.isEnabled = false
-                refreshGenresBtn.alpha = 0.6f
-                return
-            }
-            val remaining = SoloLatinoSectionStore.getRemainingManualGenreUpdates()
-            val canRun = fetchGenres != null && remaining > 0
-            refreshGenresBtn.text = if (fetchGenres == null) {
-                "Actualizar géneros (no disponible)"
-            } else {
-                "Actualizar géneros ($remaining/${SoloLatinoSectionStore.MAX_MANUAL_GENRE_UPDATES_PER_DAY} hoy)"
-            }
-            refreshGenresBtn.isEnabled = canRun
-            refreshGenresBtn.alpha = if (canRun) 1f else 0.5f
         }
 
         val yearInput = EditText(context).apply {
@@ -636,7 +818,8 @@ object SoloLatinoSettingsDialog {
 
         val noteTv = TextView(context).apply {
             text = "Siempre se envían todos los parámetros juntos (genero=, a%C3%B1o=, nota= y sort= al final). " +
-                "Se aplican en Películas, Series, Animes y Doramas; en /red/... y /genero/... la web ignora genero=."
+                "Se aplican en Películas, Series, Animes y Doramas; en /red/... y /genero/... la web ignora genero=. " +
+                "El botón de actualizar refresca géneros y plataformas en una sola consulta."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(textSecondary)
             setPadding(0, dp(context, 8), 0, 0)
@@ -687,73 +870,56 @@ object SoloLatinoSettingsDialog {
 
         var dialogRef: AlertDialog? = null
 
-        refreshGenresBtn.setOnClickListener {
-            val loader = fetchGenres ?: return@setOnClickListener
-            if (SoloLatinoSectionStore.isFetchingGenres) {
-                Toast.makeText(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            if (!SoloLatinoSectionStore.consumeManualGenreUpdate()) {
-                updateRefreshButtonState()
-                Toast.makeText(
-                    context,
-                    "Límite diario alcanzado (${SoloLatinoSectionStore.MAX_MANUAL_GENRE_UPDATES_PER_DAY}/${SoloLatinoSectionStore.MAX_MANUAL_GENRE_UPDATES_PER_DAY}). Intenta mañana.",
-                    Toast.LENGTH_SHORT
-                ).show()
-                return@setOnClickListener
-            }
-
-            SoloLatinoSectionStore.isFetchingGenres = true
-            updateRefreshButtonState(loading = true)
-            val mainHandler = Handler(Looper.getMainLooper())
-
-            CoroutineScope(Dispatchers.IO).launch {
-                val fetched = try {
-                    loader()
-                } catch (e: Exception) {
-                    Log.e("SoloLatino", "GENRES refresh err", e)
-                    null
-                } finally {
-                    SoloLatinoSectionStore.isFetchingGenres = false
-                }
-                val saved = if (!fetched.isNullOrEmpty()) {
-                    SoloLatinoSectionStore.saveGenres(fetched, markInitialSynced = true)
-                } else {
-                    false
-                }
-                mainHandler.post {
-                    if (dialogRef?.isShowing != true) return@post
-                    updateRefreshButtonState(loading = false)
-                    if (saved && fetched != null) {
+        refreshBtn.setOnClickListener {
+            runManualMetadataSync(
+                context = context,
+                fetchMetadata = fetchMetadata,
+                isDialogShowing = { dialogRef?.isShowing == true },
+                setLoading = { loading ->
+                    configureRefreshButton(refreshBtn, fetchMetadata != null, loading)
+                },
+                onComplete = { savedGenres, savedPlatforms, fetched ->
+                    if (savedGenres && fetched != null) {
                         val previousSlug = currentGenres
                             .getOrElse(generoSpinner.selectedItemPosition) { GenreOption("", "") }
                             .value
-                        currentGenres = fetched.toMutableList()
+                        currentGenres = SoloLatinoSectionStore.getGenres().toMutableList()
                         generoSpinner.adapter = makeGenreAdapter(currentGenres)
                         val newIdx = currentGenres.indexOfFirst { it.value == previousSlug }
                         generoSpinner.setSelection(newIdx.coerceAtLeast(0))
                         updateGenresMetaText()
                         updatePreview()
-                        val realCount = fetched.count { it.value.isNotBlank() }
-                        val extra = if (previousSlug.isNotBlank() && newIdx < 0) {
+                        val realCount = currentGenres.count { it.value.isNotBlank() }
+                        val platExtra = if (savedPlatforms) {
+                            " y ${SoloLatinoSectionStore.getPlatforms().size} plataformas"
+                        } else {
+                            ""
+                        }
+                        val resetExtra = if (previousSlug.isNotBlank() && newIdx < 0) {
                             " El género anterior ya no aparece y volvió a Todos."
                         } else {
                             ""
                         }
                         Toast.makeText(
                             context,
-                            "Lista actualizada ($realCount géneros).$extra",
+                            "Actualizado: $realCount géneros$platExtra.$resetExtra",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else if (savedPlatforms) {
+                        Toast.makeText(
+                            context,
+                            "No se detectaron géneros nuevos, pero se actualizaron las plataformas.",
                             Toast.LENGTH_LONG
                         ).show()
                     } else {
                         Toast.makeText(
                             context,
-                            "No se pudo actualizar los géneros (se mantiene la lista actual).",
+                            "No se pudo actualizar desde la web (se mantienen las listas actuales).",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
-            }
+            )
         }
 
         enabledCheck.setOnCheckedChangeListener { _, _ -> updatePreview() }
@@ -766,7 +932,7 @@ object SoloLatinoSettingsDialog {
         root.addView(fieldLabel(context, "Género", textSecondary))
         root.addView(generoSpinner)
         root.addView(genresMetaTv)
-        root.addView(refreshGenresBtn)
+        root.addView(refreshBtn)
         root.addView(fieldLabel(context, "Año (0 = todos)", textSecondary))
         root.addView(yearInput)
         root.addView(fieldLabel(context, "Nota mínima (0-9)", textSecondary))
@@ -778,7 +944,7 @@ object SoloLatinoSettingsDialog {
         root.addView(noteTv)
 
         updateGenresMetaText()
-        updateRefreshButtonState(loading = SoloLatinoSectionStore.isFetchingGenres)
+        configureRefreshButton(refreshBtn, fetchMetadata != null, SoloLatinoSectionStore.isFetchingMetadata)
         updatePreview()
 
         val createdDialog = AlertDialog.Builder(context)
@@ -818,7 +984,11 @@ object SoloLatinoSettingsDialog {
         }
     }
 
-    private fun showSectionsDialog(context: Context, onSaved: () -> Unit) {
+    private fun showSectionsDialog(
+        context: Context,
+        fetchMetadata: (suspend () -> MetadataSyncResult?)?,
+        onSaved: () -> Unit,
+    ) {
         val draft = SoloLatinoSectionStore.getSections().toMutableList()
 
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
@@ -848,14 +1018,14 @@ object SoloLatinoSettingsDialog {
 
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(context, 10))
+            setPadding(0, 0, 0, dp(context, 4))
         }
 
         val addBtn = Button(context).apply {
             text = "+ Agregar"
             isAllCaps = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(context, 6)
+                marginEnd = dp(context, 4)
             }
             setOnClickListener {
                 showItemEditor(context, existing = null, textSecondary = textSecondary) { newItem ->
@@ -865,11 +1035,42 @@ object SoloLatinoSettingsDialog {
             }
         }
 
-        val resetBtn = Button(context).apply {
-            text = "Restablecer"
+        val platformsBtn = Button(context).apply {
+            text = "+ Plataformas"
             isAllCaps = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(context, 6)
+                marginStart = dp(context, 4)
+            }
+            setOnClickListener {
+                val existingUrls = draft
+                    .map { SoloLatinoSectionStore.normalizeUrl(it.url).lowercase() }
+                    .toSet()
+                showPlatformsPickerDialog(
+                    context = context,
+                    existingUrls = existingUrls,
+                    fetchMetadata = fetchMetadata,
+                ) { selected ->
+                    selected.forEach { p ->
+                        draft.add(SectionItem(p.name, p.url, enabled = true))
+                    }
+                    renderRows()
+                    Toast.makeText(
+                        context,
+                        "${selected.size} plataforma(s) agregada(s). Pulsa Guardar para aplicar.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+
+        val resetBtn = Button(context).apply {
+            text = "Restablecer predeterminados"
+            isAllCaps = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(context, 10)
             }
             setOnClickListener {
                 AlertDialog.Builder(context)
@@ -891,8 +1092,9 @@ object SoloLatinoSettingsDialog {
         }
 
         topBar.addView(addBtn)
-        topBar.addView(resetBtn)
+        topBar.addView(platformsBtn)
         root.addView(topBar)
+        root.addView(resetBtn)
         root.addView(listContainer)
 
         renderRows = {
@@ -1032,6 +1234,214 @@ object SoloLatinoSettingsDialog {
                 Toast.LENGTH_LONG
             ).show()
             dialog.dismiss()
+        }
+    }
+
+    private fun showPlatformsPickerDialog(
+        context: Context,
+        existingUrls: Set<String>,
+        fetchMetadata: (suspend () -> MetadataSyncResult?)?,
+        onAddPlatforms: (List<PlatformOption>) -> Unit,
+    ) {
+        val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
+        val textSecondary = resolveColor(context, android.R.attr.textColorSecondary, Color.LTGRAY)
+
+        var platforms = SoloLatinoSectionStore.getPlatforms()
+        val selectedUrls = mutableSetOf<String>()
+
+        val scrollView = ScrollView(context)
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = dp(context, 16)
+            setPadding(pad, dp(context, 12), pad, dp(context, 8))
+        }
+        scrollView.addView(root)
+
+        val hintTv = TextView(context).apply {
+            text = "Marca las plataformas que quieras agregar como apartados. Luego podrás ordenarlas u ocultarlas."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(textSecondary)
+            setPadding(0, 0, 0, dp(context, 6))
+        }
+
+        val metaTv = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(textSecondary)
+            setPadding(0, 0, 0, dp(context, 4))
+        }
+
+        fun updateMetaText() {
+            val stamp = SoloLatinoSectionStore.getPlatformsUpdatedAt()
+            metaTv.text = if (stamp.isNotBlank()) {
+                "${platforms.size} plataformas · Actualizado: $stamp"
+            } else {
+                "${platforms.size} plataformas · Lista base (se sincroniza sola al abrir Inicio)"
+            }
+        }
+
+        val refreshBtn = Button(context).apply {
+            isAllCaps = false
+            setTextColor(textPrimary)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(context, 10)
+            }
+        }
+
+        val listContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        lateinit var renderPlatformRows: () -> Unit
+
+        renderPlatformRows = {
+            listContainer.removeAllViews()
+            platforms.forEach { item ->
+                val key = item.url.lowercase()
+                val alreadyAdded = key in existingUrls
+
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(context, 8).toFloat()
+                        setColor(Color.argb(26, 128, 128, 128))
+                    }
+                    val padH = dp(context, 6)
+                    val padV = dp(context, 6)
+                    setPadding(padH, padV, padH, padV)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = dp(context, 6)
+                    }
+                    alpha = if (alreadyAdded) 0.55f else 1f
+                }
+
+                val check = CheckBox(context).apply {
+                    isChecked = alreadyAdded || key in selectedUrls
+                    isEnabled = !alreadyAdded
+                    if (!alreadyAdded) {
+                        setOnCheckedChangeListener { _, isChecked ->
+                            if (isChecked) selectedUrls.add(key) else selectedUrls.remove(key)
+                        }
+                    }
+                }
+
+                val infoBox = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = dp(context, 4)
+                    }
+                    if (!alreadyAdded) {
+                        setOnClickListener { check.isChecked = !check.isChecked }
+                    }
+                }
+
+                val titleTv = TextView(context).apply {
+                    text = item.name
+                    setTypeface(null, Typeface.BOLD)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTextColor(textPrimary)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+
+                val subTv = TextView(context).apply {
+                    text = if (alreadyAdded) "${item.url} · Ya agregada" else item.url
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(textSecondary)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+
+                infoBox.addView(titleTv)
+                infoBox.addView(subTv)
+                row.addView(check)
+                row.addView(infoBox)
+                listContainer.addView(row)
+            }
+        }
+
+        var dialogRef: AlertDialog? = null
+
+        refreshBtn.setOnClickListener {
+            runManualMetadataSync(
+                context = context,
+                fetchMetadata = fetchMetadata,
+                isDialogShowing = { dialogRef?.isShowing == true },
+                setLoading = { loading ->
+                    configureRefreshButton(refreshBtn, fetchMetadata != null, loading)
+                },
+                onComplete = { savedGenres, savedPlatforms, _ ->
+                    if (savedPlatforms) {
+                        platforms = SoloLatinoSectionStore.getPlatforms()
+                        selectedUrls.retainAll(platforms.map { it.url.lowercase() }.toSet())
+                        updateMetaText()
+                        renderPlatformRows()
+                        val genreExtra = if (savedGenres) {
+                            " y ${SoloLatinoSectionStore.getGenres().count { it.value.isNotBlank() }} géneros"
+                        } else {
+                            ""
+                        }
+                        Toast.makeText(
+                            context,
+                            "Actualizado: ${platforms.size} plataformas$genreExtra.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else if (savedGenres) {
+                        Toast.makeText(
+                            context,
+                            "No se detectaron plataformas nuevas, pero se actualizaron los géneros.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "No se pudo actualizar desde la web (se mantienen las listas actuales).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            )
+        }
+
+        root.addView(hintTv)
+        root.addView(metaTv)
+        root.addView(refreshBtn)
+        root.addView(listContainer)
+
+        updateMetaText()
+        configureRefreshButton(refreshBtn, fetchMetadata != null, SoloLatinoSectionStore.isFetchingMetadata)
+        renderPlatformRows()
+
+        val createdDialog = AlertDialog.Builder(context)
+            .setTitle("Plataformas disponibles")
+            .setView(scrollView)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Agregar", null)
+            .create()
+        dialogRef = createdDialog
+
+        createdDialog.show()
+        createdDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val toAdd = platforms.filter {
+                val key = it.url.lowercase()
+                key in selectedUrls && key !in existingUrls
+            }
+            if (toAdd.isEmpty()) {
+                Toast.makeText(
+                    context,
+                    "Selecciona al menos una plataforma nueva.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+            onAddPlatforms(toAdd)
+            createdDialog.dismiss()
         }
     }
 

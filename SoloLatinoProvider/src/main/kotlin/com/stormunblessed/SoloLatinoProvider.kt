@@ -126,8 +126,13 @@ class SoloLatinoProvider : MainAPI() {
         val url = "$baseTarget${separator}page=$page"
         val res = app.get(url, headers = browserHeaders)
         val document = res.document
-        if (page == 1 && !SoloLatinoSectionStore.isInitialGenresSynced()) {
-            SoloLatinoSectionStore.trySaveGenresFromDocument(document)
+        if (page == 1) {
+            if (!SoloLatinoSectionStore.isInitialGenresSynced()) {
+                SoloLatinoSectionStore.trySaveGenresFromDocument(document)
+            }
+            if (!SoloLatinoSectionStore.isInitialPlatformsSynced()) {
+                SoloLatinoSectionStore.trySavePlatformsFromDocument(document)
+            }
         }
         val rawCards = document.select("div.card")
         Log.d("SoloLatino", "MAIN code=${res.code} url=$url | title=${document.title()} | rawCards=${rawCards.size}")
@@ -566,17 +571,19 @@ class SoloLatinoProvider : MainAPI() {
         return emitted.get() > 0
     }
 
-    suspend fun fetchGenresFromServer(): List<GenreOption>? {
+    suspend fun fetchMetadataFromServer(): MetadataSyncResult? {
         return runCatching {
             val url = "$mainUrl/peliculas"
             val res = app.get(url, headers = browserHeaders)
-            Log.d("SoloLatino", "GENRES fetch code=${res.code} url=$url")
+            Log.d("SoloLatino", "METADATA fetch code=${res.code} url=$url")
             if (res.code !in 200..299) return@runCatching null
-            val parsed = SoloLatinoSectionStore.parseGenresFromDocument(res.document)
-            Log.d("SoloLatino", "GENRES parsed=${parsed.size}")
-            parsed.takeIf { it.count { g -> g.value.isNotBlank() } >= 3 }
+            val genres = SoloLatinoSectionStore.parseGenresFromDocument(res.document)
+            val platforms = SoloLatinoSectionStore.parsePlatformsFromDocument(res.document)
+            Log.d("SoloLatino", "METADATA parsed genres=${genres.size} platforms=${platforms.size}")
+            MetadataSyncResult(genres = genres, platforms = platforms)
+                .takeIf { it.genres.isNotEmpty() || it.platforms.isNotEmpty() }
         }.onFailure {
-            Log.e("SoloLatino", "GENRES fetch err: ${it.javaClass.simpleName}: ${it.message}")
+            Log.e("SoloLatino", "METADATA fetch err: ${it.javaClass.simpleName}: ${it.message}")
         }.getOrNull()
     }
 }
