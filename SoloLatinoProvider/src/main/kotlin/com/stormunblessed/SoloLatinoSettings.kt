@@ -7,10 +7,13 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -27,13 +30,25 @@ import android.widget.TextView
 import android.widget.Toast
 import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.mainPageOf
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.nodes.Document
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class SectionItem(
     val name: String,
     val url: String,
     val enabled: Boolean = true,
+)
+
+data class GenreOption(
+    val value: String,
+    val label: String,
 )
 
 data class SoloLatinoFilters(
@@ -48,9 +63,20 @@ object SoloLatinoSectionStore {
     private const val PREFS_NAME = "sololatino_prefs"
     private const val KEY_SECTIONS = "custom_sections_v1"
     private const val KEY_FILTERS = "global_filters_v1"
+    private const val KEY_GENRES = "cached_genres_v1"
+    private const val KEY_GENRES_INITIAL_SYNCED = "genres_initial_synced_v1"
+    private const val KEY_GENRES_UPDATED_AT = "genres_updated_at_v1"
+    private const val KEY_GENRES_MANUAL_DATE = "genres_manual_date_v1"
+    private const val KEY_GENRES_MANUAL_COUNT = "genres_manual_count_v1"
+    private const val MIN_REAL_GENRES = 3
+
+    const val MAX_MANUAL_GENRE_UPDATES_PER_DAY = 2
 
     @Volatile
     private var prefs: SharedPreferences? = null
+
+    @Volatile
+    var isFetchingGenres: Boolean = false
 
     val sortOptions: List<Pair<String, String>> = listOf(
         "popular" to "popular (Más popular)",
@@ -60,6 +86,29 @@ object SoloLatinoSectionStore {
     )
 
     private val validSortKeys: Set<String> = sortOptions.map { it.first }.toSet()
+
+    val defaultGenres: List<GenreOption> = listOf(
+        GenreOption("", "Género: Todos"),
+        GenreOption("accion", "Acción"),
+        GenreOption("animacion", "Animación"),
+        GenreOption("anime", "Anime"),
+        GenreOption("aventura", "Aventura"),
+        GenreOption("belica", "Bélica"),
+        GenreOption("ciencia-ficcion", "Ciencia Ficción"),
+        GenreOption("comedia", "Comedia"),
+        GenreOption("crimen", "Crimen"),
+        GenreOption("documental", "Documental"),
+        GenreOption("drama", "Drama"),
+        GenreOption("familia", "Familia"),
+        GenreOption("fantasia", "Fantasía"),
+        GenreOption("historia", "Historia"),
+        GenreOption("misterio", "Misterio"),
+        GenreOption("musica", "Música"),
+        GenreOption("romance", "Romance"),
+        GenreOption("suspense", "Suspense"),
+        GenreOption("terror", "Terror"),
+        GenreOption("western", "Western"),
+    )
 
     val defaultFilters: SoloLatinoFilters = SoloLatinoFilters()
 
@@ -113,7 +162,7 @@ object SoloLatinoSectionStore {
                 }
             )
         }
-        prefs?.edit()?.putString(KEY_SECTIONS, arr.toString())?.apply()
+        prefs?.edit()?.putString(KEY_SECTIONS, arr.toString())?.commit()
     }
 
     fun getFilters(): SoloLatinoFilters {
@@ -124,7 +173,7 @@ object SoloLatinoSectionStore {
             val obj = JSONObject(raw)
             SoloLatinoFilters(
                 enabled = obj.optBoolean("enabled", false),
-                genero = obj.optString("genero", "").trim(),
+                genero = obj.optString("genero", "").trim().lowercase(),
                 year = obj.optInt("year", 0).takeIf { it > 0 } ?: 0,
                 nota = obj.optInt("nota", 0).coerceIn(0, 9),
                 sort = validSort(obj.optString("sort", "popular")),
@@ -135,7 +184,7 @@ object SoloLatinoSectionStore {
     fun saveFilters(filters: SoloLatinoFilters) {
         val clean = SoloLatinoFilters(
             enabled = filters.enabled,
-            genero = filters.genero.trim(),
+            genero = filters.genero.trim().lowercase(),
             year = filters.year.takeIf { it > 0 } ?: 0,
             nota = filters.nota.coerceIn(0, 9),
             sort = validSort(filters.sort),
@@ -147,21 +196,151 @@ object SoloLatinoSectionStore {
             put("nota", clean.nota)
             put("sort", clean.sort)
         }
-        prefs?.edit()?.putString(KEY_FILTERS, obj.toString())?.apply()
+        prefs?.edit()?.putString(KEY_FILTERS, obj.toString())?.commit()
+    }
+
+    fun getGenres(): List<GenreOption> {
+        val raw = prefs?.getString(KEY_GENRES, null).orEmpty()
+        if (raw.isBlank()) return defaultGenres
+
+        return runCatching {
+            val arr = JSONArray(raw)
+            val parsed = buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val value = obj.optString("value", "").trim().lowercase()
+                    val label = obj.optString("label", "").trim()
+                    if (label.isNotBlank()) add(GenreOption(value, label))
+                }
+            }
+            if (parsed.count { it.value.isNotBlank() } >= MIN_REAL_GENRES) {
+                ensureAllOptionFirst(parsed)
+            } else {
+                defaultGenres
+            }
+        }.getOrDefault(defaultGenres)
+    }
+
+    fun getGenresUpdatedAt(): String =
+        prefs?.getString(KEY_GENRES_UPDATED_AT, "").orEmpty()
+
+    fun isInitialGenresSynced(): Boolean =
+        prefs?.getBoolean(KEY_GENRES_INITIAL_SYNCED, false) ?: false
+
+    fun parseGenresFromDocument(document: Document): List<GenreOption> {
+        val options = document.select("select[name=genero] option")
+        if (options.isEmpty()) return emptyList()
+
+        val seen = LinkedHashMap<String, GenreOption>()
+        options.forEach { opt ->
+            val slug = opt.attr("value").trim().lowercase()
+            val label = opt.text().trim()
+            if (label.isBlank()) return@forEach
+            if (!seen.containsKey(slug)) {
+                seen[slug] = GenreOption(
+                    value = slug,
+                    label = if (slug.isEmpty()) "Género: Todos" else label
+                )
+            }
+        }
+        return ensureAllOptionFirst(seen.values.toList())
+    }
+
+    private fun ensureAllOptionFirst(items: List<GenreOption>): List<GenreOption> {
+        val list = items.toMutableList()
+        val allIdx = list.indexOfFirst { it.value.isEmpty() }
+        if (allIdx < 0) {
+            list.add(0, GenreOption("", "Género: Todos"))
+        } else if (allIdx > 0) {
+            val allItem = list.removeAt(allIdx)
+            list.add(0, allItem)
+        }
+        return list
+    }
+
+    fun saveGenres(genres: List<GenreOption>, markInitialSynced: Boolean = true): Boolean {
+        val normalized = ensureAllOptionFirst(genres)
+        if (normalized.count { it.value.isNotBlank() } < MIN_REAL_GENRES) return false
+
+        val arr = JSONArray()
+        normalized.forEach { g ->
+            arr.put(
+                JSONObject().apply {
+                    put("value", g.value.trim().lowercase())
+                    put("label", g.label.trim())
+                }
+            )
+        }
+        val editor = prefs?.edit() ?: return false
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
+        editor.putString(KEY_GENRES, arr.toString())
+        editor.putString(KEY_GENRES_UPDATED_AT, stamp)
+        if (markInitialSynced) {
+            editor.putBoolean(KEY_GENRES_INITIAL_SYNCED, true)
+        }
+        editor.commit()
+        return true
+    }
+
+    /**
+     * Aprovecha el HTML que ya descarga getMainPage (0 peticiones extra).
+     * Solo guarda una vez hasta que el usuario pulse "Actualizar géneros".
+     */
+    @Synchronized
+    fun trySaveGenresFromDocument(document: Document): Boolean {
+        if (isInitialGenresSynced()) return false
+        val parsed = parseGenresFromDocument(document)
+        val saved = saveGenres(parsed, markInitialSynced = true)
+        if (saved) {
+            Log.d(
+                "SoloLatino",
+                "GENRES initial sync ok: ${parsed.count { it.value.isNotBlank() }} géneros"
+            )
+        }
+        return saved
+    }
+
+    private fun todayKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    fun getRemainingManualGenreUpdates(): Int {
+        val p = prefs ?: return MAX_MANUAL_GENRE_UPDATES_PER_DAY
+        val storedDate = p.getString(KEY_GENRES_MANUAL_DATE, "").orEmpty()
+        if (storedDate != todayKey()) return MAX_MANUAL_GENRE_UPDATES_PER_DAY
+        val used = p.getInt(KEY_GENRES_MANUAL_COUNT, 0).coerceAtLeast(0)
+        return (MAX_MANUAL_GENRE_UPDATES_PER_DAY - used).coerceAtLeast(0)
+    }
+
+    fun consumeManualGenreUpdate(): Boolean {
+        val p = prefs ?: return false
+        val today = todayKey()
+        val storedDate = p.getString(KEY_GENRES_MANUAL_DATE, "").orEmpty()
+        val used = if (storedDate == today) p.getInt(KEY_GENRES_MANUAL_COUNT, 0).coerceAtLeast(0) else 0
+        if (used >= MAX_MANUAL_GENRE_UPDATES_PER_DAY) return false
+        p.edit()
+            .putString(KEY_GENRES_MANUAL_DATE, today)
+            .putInt(KEY_GENRES_MANUAL_COUNT, used + 1)
+            .commit()
+        return true
     }
 
     fun filtersSummary(filters: SoloLatinoFilters): String {
         if (!filters.enabled) return "Desactivados (cada apartado usa su URL tal cual)"
-        val gen = filters.genero.trim().ifBlank { "Todos (genero=)" }
+        val genLabel = if (filters.genero.isBlank()) {
+            "Todos (genero=)"
+        } else {
+            getGenres().firstOrNull { it.value == filters.genero }?.label ?: filters.genero
+        }
         val yr = if (filters.year > 0) filters.year.toString() else "0 (Todos)"
         val rating = if (filters.nota > 0) "${filters.nota}+" else "0 (Todas)"
-        return "Activos · Género: $gen · Año: $yr · Nota: $rating · Sort: ${validSort(filters.sort)}"
+        return "Activos · Género: $genLabel · Año: $yr · Nota: $rating · Sort: ${validSort(filters.sort)}"
     }
 
     fun getEnabledMainPage(): List<MainPageData> {
         val enabled = getSections()
             .filter { it.enabled && it.name.isNotBlank() && it.url.isNotBlank() }
             .ifEmpty { defaultSections.filter { it.enabled } }
+        Log.d("SoloLatino", "MAINPAGE -> ${enabled.joinToString { "${it.name}(${it.url})" }}")
         return mainPageOf(*enabled.map { it.url to it.name }.toTypedArray())
     }
 
@@ -211,7 +390,7 @@ object SoloLatinoSectionStore {
     /**
      * Aplica los filtros globales en orden estricto:
      *   genero=<valor o vacío>&año=<0 o año>&nota=<0..9>&sort=<popular|updated|rating|az>
-     * Si el apartado ya tiene genero=... (ej. Cartoons -> animacion), lo conserva.
+     * Si el apartado ya tiene genero=..., lo conserva.
      */
     fun applyFilters(
         rawUrl: String,
@@ -263,7 +442,10 @@ object SoloLatinoSectionStore {
 }
 
 object SoloLatinoSettingsDialog {
-    fun show(context: Context) {
+    fun show(
+        context: Context,
+        fetchGenres: (suspend () -> List<GenreOption>?)? = null,
+    ) {
         SoloLatinoSectionStore.init(context)
 
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
@@ -308,7 +490,7 @@ object SoloLatinoSettingsDialog {
             isAllCaps = false
             setTextColor(textPrimary)
             setOnClickListener {
-                showFiltersDialog(context) { refreshSummaries() }
+                showFiltersDialog(context, fetchGenres) { refreshSummaries() }
             }
         }
 
@@ -326,7 +508,11 @@ object SoloLatinoSettingsDialog {
             .show()
     }
 
-    private fun showFiltersDialog(context: Context, onSaved: () -> Unit) {
+    private fun showFiltersDialog(
+        context: Context,
+        fetchGenres: (suspend () -> List<GenreOption>?)?,
+        onSaved: () -> Unit,
+    ) {
         val current = SoloLatinoSectionStore.getFilters()
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
         val textSecondary = resolveColor(context, android.R.attr.textColorSecondary, Color.LTGRAY)
@@ -345,11 +531,63 @@ object SoloLatinoSettingsDialog {
             setTextColor(textPrimary)
         }
 
-        val generoInput = EditText(context).apply {
-            hint = "Vacío = todos (emite genero=)"
-            setText(current.genero)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            isSingleLine = true
+        var currentGenres = SoloLatinoSectionStore.getGenres().toMutableList()
+        if (current.genero.isNotBlank() && currentGenres.none { it.value == current.genero }) {
+            currentGenres.add(GenreOption(current.genero, "${current.genero} (actual)"))
+        }
+
+        fun makeGenreAdapter(items: List<GenreOption>): ArrayAdapter<String> =
+            ArrayAdapter(
+                context,
+                android.R.layout.simple_spinner_item,
+                items.map { it.label }
+            ).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+
+        val generoSpinner = Spinner(context).apply {
+            adapter = makeGenreAdapter(currentGenres)
+            val idx = currentGenres.indexOfFirst { it.value == current.genero }.coerceAtLeast(0)
+            setSelection(idx)
+        }
+
+        val genresMetaTv = TextView(context).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(textSecondary)
+            setPadding(0, dp(context, 4), 0, dp(context, 4))
+        }
+
+        fun updateGenresMetaText() {
+            val realCount = currentGenres.count { it.value.isNotBlank() }
+            val stamp = SoloLatinoSectionStore.getGenresUpdatedAt()
+            genresMetaTv.text = if (stamp.isNotBlank()) {
+                "$realCount géneros · Actualizado: $stamp"
+            } else {
+                "$realCount géneros · Lista base (se sincroniza sola al abrir Inicio)"
+            }
+        }
+
+        val refreshGenresBtn = Button(context).apply {
+            isAllCaps = false
+            setTextColor(textPrimary)
+        }
+
+        fun updateRefreshButtonState(loading: Boolean = false) {
+            if (loading) {
+                refreshGenresBtn.text = "Actualizando..."
+                refreshGenresBtn.isEnabled = false
+                refreshGenresBtn.alpha = 0.6f
+                return
+            }
+            val remaining = SoloLatinoSectionStore.getRemainingManualGenreUpdates()
+            val canRun = fetchGenres != null && remaining > 0
+            refreshGenresBtn.text = if (fetchGenres == null) {
+                "Actualizar géneros (no disponible)"
+            } else {
+                "Actualizar géneros ($remaining/${SoloLatinoSectionStore.MAX_MANUAL_GENRE_UPDATES_PER_DAY} hoy)"
+            }
+            refreshGenresBtn.isEnabled = canRun
+            refreshGenresBtn.alpha = if (canRun) 1f else 0.5f
         }
 
         val yearInput = EditText(context).apply {
@@ -398,19 +636,22 @@ object SoloLatinoSettingsDialog {
 
         val noteTv = TextView(context).apply {
             text = "Siempre se envían todos los parámetros juntos (genero=, a%C3%B1o=, nota= y sort= al final). " +
-                "Si un apartado ya tiene genero=... (ej. Cartoons), se conserva ese género."
+                "Se aplican en Películas, Series, Animes y Doramas; en /red/... y /genero/... la web ignora genero=."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTextColor(textSecondary)
             setPadding(0, dp(context, 8), 0, 0)
         }
 
         fun buildDraft(): SoloLatinoFilters {
+            val selectedGenre = currentGenres
+                .getOrElse(generoSpinner.selectedItemPosition) { GenreOption("", "Género: Todos") }
+                .value
             val yearVal = yearInput.text.toString().trim().toIntOrNull()?.takeIf { it > 0 } ?: 0
             val notaVal = notaSpinner.selectedItemPosition.coerceIn(0, 9)
             val sortVal = sortKeys.getOrElse(sortSpinner.selectedItemPosition) { "popular" }
             return SoloLatinoFilters(
                 enabled = enabledCheck.isChecked,
-                genero = generoInput.text.toString().trim(),
+                genero = selectedGenre,
                 year = yearVal,
                 nota = notaVal,
                 sort = sortVal,
@@ -444,15 +685,88 @@ object SoloLatinoSettingsDialog {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
+        var dialogRef: AlertDialog? = null
+
+        refreshGenresBtn.setOnClickListener {
+            val loader = fetchGenres ?: return@setOnClickListener
+            if (SoloLatinoSectionStore.isFetchingGenres) {
+                Toast.makeText(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!SoloLatinoSectionStore.consumeManualGenreUpdate()) {
+                updateRefreshButtonState()
+                Toast.makeText(
+                    context,
+                    "Límite diario alcanzado (${SoloLatinoSectionStore.MAX_MANUAL_GENRE_UPDATES_PER_DAY}/${SoloLatinoSectionStore.MAX_MANUAL_GENRE_UPDATES_PER_DAY}). Intenta mañana.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                return@setOnClickListener
+            }
+
+            SoloLatinoSectionStore.isFetchingGenres = true
+            updateRefreshButtonState(loading = true)
+            val mainHandler = Handler(Looper.getMainLooper())
+
+            CoroutineScope(Dispatchers.IO).launch {
+                val fetched = try {
+                    loader()
+                } catch (e: Exception) {
+                    Log.e("SoloLatino", "GENRES refresh err", e)
+                    null
+                } finally {
+                    SoloLatinoSectionStore.isFetchingGenres = false
+                }
+                val saved = if (!fetched.isNullOrEmpty()) {
+                    SoloLatinoSectionStore.saveGenres(fetched, markInitialSynced = true)
+                } else {
+                    false
+                }
+                mainHandler.post {
+                    if (dialogRef?.isShowing != true) return@post
+                    updateRefreshButtonState(loading = false)
+                    if (saved && fetched != null) {
+                        val previousSlug = currentGenres
+                            .getOrElse(generoSpinner.selectedItemPosition) { GenreOption("", "") }
+                            .value
+                        currentGenres = fetched.toMutableList()
+                        generoSpinner.adapter = makeGenreAdapter(currentGenres)
+                        val newIdx = currentGenres.indexOfFirst { it.value == previousSlug }
+                        generoSpinner.setSelection(newIdx.coerceAtLeast(0))
+                        updateGenresMetaText()
+                        updatePreview()
+                        val realCount = fetched.count { it.value.isNotBlank() }
+                        val extra = if (previousSlug.isNotBlank() && newIdx < 0) {
+                            " El género anterior ya no aparece y volvió a Todos."
+                        } else {
+                            ""
+                        }
+                        Toast.makeText(
+                            context,
+                            "Lista actualizada ($realCount géneros).$extra",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "No se pudo actualizar los géneros (se mantiene la lista actual).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        }
+
         enabledCheck.setOnCheckedChangeListener { _, _ -> updatePreview() }
-        generoInput.addTextChangedListener(watcher)
+        generoSpinner.onItemSelectedListener = itemListener
         yearInput.addTextChangedListener(watcher)
         notaSpinner.onItemSelectedListener = itemListener
         sortSpinner.onItemSelectedListener = itemListener
 
         root.addView(enabledCheck)
-        root.addView(fieldLabel(context, "Género (slug, ej: accion)", textSecondary))
-        root.addView(generoInput)
+        root.addView(fieldLabel(context, "Género", textSecondary))
+        root.addView(generoSpinner)
+        root.addView(genresMetaTv)
+        root.addView(refreshGenresBtn)
         root.addView(fieldLabel(context, "Año (0 = todos)", textSecondary))
         root.addView(yearInput)
         root.addView(fieldLabel(context, "Nota mínima (0-9)", textSecondary))
@@ -463,21 +777,24 @@ object SoloLatinoSettingsDialog {
         root.addView(previewTv)
         root.addView(noteTv)
 
+        updateGenresMetaText()
+        updateRefreshButtonState(loading = SoloLatinoSectionStore.isFetchingGenres)
         updatePreview()
 
-        val dialog = AlertDialog.Builder(context)
+        val createdDialog = AlertDialog.Builder(context)
             .setTitle("Filtros de SoloLatino")
             .setView(scrollView)
             .setNegativeButton("Cancelar", null)
             .setNeutralButton("Restablecer", null)
             .setPositiveButton("Guardar", null)
             .create()
+        dialogRef = createdDialog
 
-        dialog.show()
+        createdDialog.show()
 
-        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+        createdDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             enabledCheck.isChecked = false
-            generoInput.setText("")
+            generoSpinner.setSelection(0)
             yearInput.setText("0")
             notaSpinner.setSelection(0)
             sortSpinner.setSelection(0)
@@ -489,15 +806,15 @@ object SoloLatinoSettingsDialog {
             ).show()
         }
 
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        createdDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             SoloLatinoSectionStore.saveFilters(buildDraft())
             onSaved()
             Toast.makeText(
                 context,
-                "Filtros guardados. Recarga la portada para ver cambios.",
+                "Filtros guardados. Desliza para recargar Inicio (o cambia de proveedor y vuelve).",
                 Toast.LENGTH_LONG
             ).show()
-            dialog.dismiss()
+            createdDialog.dismiss()
         }
     }
 
@@ -711,7 +1028,7 @@ object SoloLatinoSettingsDialog {
             onSaved()
             Toast.makeText(
                 context,
-                "Guardado. Recarga la portada o reinicia CloudStream para ver cambios.",
+                "Guardado. Cambia de proveedor y vuelve a SoloLatino (o reinicia la app) para ver el nuevo orden.",
                 Toast.LENGTH_LONG
             ).show()
             dialog.dismiss()

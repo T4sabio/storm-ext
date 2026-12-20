@@ -8,9 +8,12 @@ import android.content.Context
 class SoloLatinoProviderPlugin: Plugin() {
     override fun load(context: Context) {
         SoloLatinoSectionStore.init(context)
-        registerMainAPI(SoloLatinoProvider())
+        val provider = SoloLatinoProvider()
+        registerMainAPI(provider)
         openSettings = { ctx ->
-            SoloLatinoSettingsDialog.show(ctx)
+            SoloLatinoSettingsDialog.show(ctx) {
+                provider.fetchGenresFromServer()
+            }
         }
     }
 }

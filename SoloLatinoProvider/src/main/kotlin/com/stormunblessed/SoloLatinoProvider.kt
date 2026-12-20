@@ -126,6 +126,9 @@ class SoloLatinoProvider : MainAPI() {
         val url = "$baseTarget${separator}page=$page"
         val res = app.get(url, headers = browserHeaders)
         val document = res.document
+        if (page == 1 && !SoloLatinoSectionStore.isInitialGenresSynced()) {
+            SoloLatinoSectionStore.trySaveGenresFromDocument(document)
+        }
         val rawCards = document.select("div.card")
         Log.d("SoloLatino", "MAIN code=${res.code} url=$url | title=${document.title()} | rawCards=${rawCards.size}")
 
@@ -561,6 +564,20 @@ class SoloLatinoProvider : MainAPI() {
 
         Log.d("SoloLatino", "LINKS DONE emitted=${emitted.get()}")
         return emitted.get() > 0
+    }
+
+    suspend fun fetchGenresFromServer(): List<GenreOption>? {
+        return runCatching {
+            val url = "$mainUrl/peliculas"
+            val res = app.get(url, headers = browserHeaders)
+            Log.d("SoloLatino", "GENRES fetch code=${res.code} url=$url")
+            if (res.code !in 200..299) return@runCatching null
+            val parsed = SoloLatinoSectionStore.parseGenresFromDocument(res.document)
+            Log.d("SoloLatino", "GENRES parsed=${parsed.size}")
+            parsed.takeIf { it.count { g -> g.value.isNotBlank() } >= 3 }
+        }.onFailure {
+            Log.e("SoloLatino", "GENRES fetch err: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrNull()
     }
 }
 
