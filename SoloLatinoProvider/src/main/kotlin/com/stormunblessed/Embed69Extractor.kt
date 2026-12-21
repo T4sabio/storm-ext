@@ -24,10 +24,14 @@ import com.lagradost.cloudstream3.utils.Qualities
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 object Embed69Extractor {
     private const val TAG = "SoloLatino"
     private const val MAX_ALTCHA_ATTEMPTS = 1024
+    private const val ALTCHA_TIMEOUT_MS = 20_000L
     private val VOE_REDIRECT = Regex("""window\.location\.href\s*=\s*'([^']+)'""")
     private val ALTCHA_PARAMETERS = Regex(""""parameters"\s*:\s*(\{[^{}]*\})""")
     private val ALTCHA_SIGNATURE = Regex(""""signature"\s*:\s*"([^"]+)"""")
@@ -314,9 +318,13 @@ object Embed69Extractor {
         timeoutMs: Long = 15_000L,
         batchSize: Int = 16_384,
         logTag: String = "POW",
+        checkCancelled: (() -> Unit)? = null,
     ): PowMatch? {
         if (difficulty !in minDifficulty..maxDifficulty) {
-            Log.w(TAG, "$logTag dificultad fuera de rango: $difficulty (permitido $minDifficulty..$maxDifficulty)")
+            Log.e(
+                TAG,
+                "$logTag dificultad no soportada: $difficulty (permitido $minDifficulty..$maxDifficulty)"
+            )
             return null
         }
         if (maxNonce <= 0L || batchSize <= 0) {
@@ -333,8 +341,10 @@ object Embed69Extractor {
 
         var nonce = 0L
         while (nonce < maxNonce) {
-            if (thread.isInterrupted || System.nanoTime() >= deadlineNs) {
-                Log.w(TAG, "$logTag abortado en nonce=$nonce (timeout/interrupción, diff=$difficulty)")
+            checkCancelled?.invoke()
+            if (thread.isInterrupted || System.nanoTime() - deadlineNs >= 0L) {
+                val reason = if (thread.isInterrupted) "interrupción" else "timeout"
+                Log.w(TAG, "$logTag abortado en nonce=$nonce ($reason, diff=$difficulty)")
                 return null
             }
             val end = minOf(maxNonce, nonce + batchSize.toLong())
@@ -355,8 +365,32 @@ object Embed69Extractor {
         return null
     }
 
-    private fun solveAnubisNonce(randomData: String, difficulty: Int): String? {
-        val match = findPowMatch(
+    private suspend fun findPowMatchAsync(
+        challenge: String,
+        difficulty: Int,
+        minDifficulty: Int = 1,
+        maxDifficulty: Int = 5,
+        maxNonce: Long = MAX_ANUBIS_NONCE,
+        timeoutMs: Long = 15_000L,
+        batchSize: Int = 16_384,
+        logTag: String = "POW",
+    ): PowMatch? = withContext(Dispatchers.Default) {
+        val ctx = this.coroutineContext
+        findPowMatch(
+            challenge = challenge,
+            difficulty = difficulty,
+            minDifficulty = minDifficulty,
+            maxDifficulty = maxDifficulty,
+            maxNonce = maxNonce,
+            timeoutMs = timeoutMs,
+            batchSize = batchSize,
+            logTag = logTag,
+            checkCancelled = { ctx.ensureActive() },
+        )
+    }
+
+    private suspend fun solveAnubisNonce(randomData: String, difficulty: Int): String? {
+        val match = findPowMatchAsync(
             challenge = randomData,
             difficulty = difficulty,
             minDifficulty = 1,
@@ -386,14 +420,30 @@ object Embed69Extractor {
      *  - legacy: proof-of-work, find the first nonce whose `sha256(POW_CHALLENGE + nonce)`
      *    starts with `POW_DIFFICULTY` zeroes, then `key = sha256(POW_CHALLENGE + nonce + POW_SALT)`.
      */
-    private fun deriveKeyFromScript(script: String): ByteArray? {
+    private suspend fun deriveKeyFromScript(script: String): ByteArray? {
         val challenge = scriptString(script, "LINK_CHALLENGE")
         val salt = scriptString(script, "LINK_SALT")
         if (challenge != null && salt != null) return sha256Bytes(challenge + salt)
         val powChallenge = scriptString(script, "POW_CHALLENGE") ?: return null
         val powSalt = scriptString(script, "POW_SALT") ?: return null
         val difficulty = scriptInt(script, "POW_DIFFICULTY") ?: return null
-        return deriveAesKey(powChallenge, difficulty, powSalt)
+        return deriveAesKeyAsync(powChallenge, difficulty, powSalt)
+    }
+
+    private suspend fun deriveAesKeyAsync(
+        challenge: String,
+        difficulty: Int,
+        salt: String,
+    ): ByteArray? {
+        val match = findPowMatchAsync(
+            challenge = challenge,
+            difficulty = difficulty,
+            minDifficulty = 0,
+            maxDifficulty = 5,
+            maxNonce = MAX_ANUBIS_NONCE,
+            logTag = "POW-LEGACY",
+        ) ?: return null
+        return sha256Bytes(challenge + match.nonce + salt)
     }
 
     private fun describeMissingKey(script: String): String {
@@ -457,7 +507,7 @@ object Embed69Extractor {
                 lastHttpCode = challengeResponse.code
                 cookies = cookies + challengeResponse.cookies
                 val challengeText = challengeResponse.text
-                val solution = solveAltcha(challengeText)
+                val solution = solveAltchaAsync(challengeText)
                 if (solution == null) {
                     Log.w(
                         TAG,
@@ -569,7 +619,24 @@ object Embed69Extractor {
         }
     }
 
-    private fun solveAltcha(challengeText: String): Pair<Long, String>? {
+    private suspend fun solveAltchaAsync(challengeText: String): Pair<Long, String>? =
+        withContext(Dispatchers.Default) {
+            val ctx = this.coroutineContext
+            solveAltcha(
+                challengeText = challengeText,
+                timeoutMs = ALTCHA_TIMEOUT_MS,
+                checkCancelled = { ctx.ensureActive() },
+            )
+        }
+
+    private fun solveAltcha(
+        challengeText: String,
+        timeoutMs: Long = ALTCHA_TIMEOUT_MS,
+        checkCancelled: (() -> Unit)? = null,
+    ): Pair<Long, String>? {
+        val startNs = System.nanoTime()
+        val deadlineNs = startNs + timeoutMs * 1_000_000L
+        val thread = Thread.currentThread()
         return try {
             val nonceHex = ALTCHA_NONCE.find(challengeText)?.groupValues?.get(1) ?: return null
             val saltHex = ALTCHA_SALT.find(challengeText)?.groupValues?.get(1) ?: return null
@@ -577,7 +644,7 @@ object Embed69Extractor {
                 ?: return null
             val cost = ALTCHA_COST.find(challengeText)?.groupValues?.get(1)?.toIntOrNull() ?: return null
             val keyLength = ALTCHA_KEY_LENGTH.find(challengeText)?.groupValues?.get(1)?.toIntOrNull() ?: 32
-            if (prefix.isEmpty() || cost <= 0) return null
+            if (prefix.isEmpty() || cost <= 0 || keyLength <= 0) return null
             val nonce = hexToBytes(nonceHex) ?: return null
             val salt = hexToBytes(saltHex) ?: return null
 
@@ -585,22 +652,63 @@ object Embed69Extractor {
             System.arraycopy(nonce, 0, password, 0, nonce.size)
             var counter = 0
             while (counter < MAX_ALTCHA_ATTEMPTS) {
+                checkCancelled?.invoke()
+                if (thread.isInterrupted || System.nanoTime() - deadlineNs >= 0L) {
+                    val reason = if (thread.isInterrupted) "interrupción" else "timeout"
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    Log.w(TAG, "ALTCHA abortado en counter=$counter ($reason, elapsedMs=$elapsedMs, cost=$cost)")
+                    return null
+                }
                 password[nonce.size] = (counter ushr 24).toByte()
                 password[nonce.size + 1] = (counter ushr 16).toByte()
                 password[nonce.size + 2] = (counter ushr 8).toByte()
                 password[nonce.size + 3] = counter.toByte()
-                val derived = pbkdf2Sha256(password, salt, cost, keyLength)
+                val derived = pbkdf2Sha256(
+                    password = password,
+                    salt = salt,
+                    iterations = cost,
+                    keyLength = keyLength,
+                    deadlineNs = deadlineNs,
+                    thread = thread,
+                    checkCancelled = checkCancelled,
+                )
+                if (derived == null) {
+                    val reason = if (thread.isInterrupted) "interrupción" else "timeout"
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    Log.w(
+                        TAG,
+                        "ALTCHA abortado dentro de PBKDF2 en counter=$counter ($reason, elapsedMs=$elapsedMs, cost=$cost)"
+                    )
+                    return null
+                }
                 val derivedHex = derived.joinToString("") { "%02x".format(it) }
-                if (derivedHex.startsWith(prefix)) return counter.toLong() to derivedHex
+                if (derivedHex.startsWith(prefix)) {
+                    val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                    Log.d(TAG, "ALTCHA ok counter=$counter cost=$cost elapsedMs=$elapsedMs")
+                    return counter.toLong() to derivedHex
+                }
                 counter++
             }
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            Log.w(TAG, "ALTCHA sin solución hasta counter=$MAX_ALTCHA_ATTEMPTS (cost=$cost, elapsedMs=$elapsedMs)")
             null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            Log.w(TAG, "ALTCHA err: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }
 
-    private fun pbkdf2Sha256(password: ByteArray, salt: ByteArray, iterations: Int, keyLength: Int): ByteArray {
+    private fun pbkdf2Sha256(
+        password: ByteArray,
+        salt: ByteArray,
+        iterations: Int,
+        keyLength: Int,
+        deadlineNs: Long? = null,
+        thread: Thread = Thread.currentThread(),
+        checkCancelled: (() -> Unit)? = null,
+    ): ByteArray? {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(password, "HmacSHA256"))
         val hashLength = 32
@@ -612,6 +720,10 @@ object Embed69Extractor {
         var offset = 0
         var block = 1
         while (offset < keyLength) {
+            checkCancelled?.invoke()
+            if (thread.isInterrupted || (deadlineNs != null && System.nanoTime() - deadlineNs >= 0L)) {
+                return null
+            }
             blockIndex[0] = (block ushr 24).toByte()
             blockIndex[1] = (block ushr 16).toByte()
             blockIndex[2] = (block ushr 8).toByte()
@@ -622,6 +734,12 @@ object Embed69Extractor {
             mac.doFinal(current, 0)
             System.arraycopy(current, 0, mixed, 0, hashLength)
             for (i in 1 until iterations) {
+                if ((i and 0xFFF) == 0) {
+                    checkCancelled?.invoke()
+                    if (thread.isInterrupted || (deadlineNs != null && System.nanoTime() - deadlineNs >= 0L)) {
+                        return null
+                    }
+                }
                 mac.update(current)
                 mac.doFinal(next, 0)
                 for (j in 0 until hashLength) mixed[j] = (mixed[j].toInt() xor next[j].toInt()).toByte()
