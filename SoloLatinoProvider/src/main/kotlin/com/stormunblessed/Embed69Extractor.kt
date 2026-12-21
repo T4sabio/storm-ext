@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
 import java.net.URLEncoder
 import java.security.MessageDigest
 import javax.crypto.Cipher
@@ -20,6 +21,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 object Embed69Extractor {
+    private const val TAG = "SoloLatino"
     private const val MAX_ALTCHA_ATTEMPTS = 1024
     private val VOE_REDIRECT = Regex("""window\.location\.href\s*=\s*'([^']+)'""")
     private val ALTCHA_PARAMETERS = Regex(""""parameters"\s*:\s*(\{[^{}]*\})""")
@@ -43,8 +45,19 @@ object Embed69Extractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val html = fetchHtml(url, referer) ?: return
-        loadFromHtml(html, url, subtitleCallback, callback)
+        val result = fetchHtml(url, referer)
+        if (result == null) {
+            Log.w(TAG, "EMBED69 step=load FAIL | reason=fetchHtml_null url=$url found=0 decrypted=0 extracted=0")
+            return
+        }
+        loadFromHtml(
+            html = result.html,
+            referer = url,
+            subtitleCallback = subtitleCallback,
+            callback = callback,
+            httpCode = result.httpCode,
+            sourceUrl = url,
+        )
     }
 
     suspend fun loadFromDocument(
@@ -60,25 +73,103 @@ object Embed69Extractor {
         html: String,
         referer: String,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        callback: (ExtractorLink) -> Unit,
+        httpCode: Int? = null,
+        sourceUrl: String = referer,
     ) {
+        val httpLabel = httpCode?.toString() ?: "doc"
         // The player markup moved the payload/keys inside an IIFE and changed the key
         // derivation, so parse both schemes instead of relying on fixed offsets.
-        val aesKey = deriveKeyFromScript(html) ?: return
-        val dataLink = DATA_LINK.find(html)?.groupValues?.get(1) ?: return
-        AppUtils.tryParseJson<List<ServersByLang>>(dataLink)?.amap { lang ->
-            val links = lang.sortedEmbeds.mapNotNull { it.link }.amap { decryptAES(it, aesKey) }
+        val aesKey = deriveKeyFromScript(html)
+        if (aesKey == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=derive_key FAIL | http=$httpLabel url=$sourceUrl htmlLen=${html.length} " +
+                    "anubis=${ANUBIS_CHALLENGE.containsMatchIn(html)} ${describeMissingKey(html)} " +
+                    "found=0 decrypted=0 extracted=0"
+            )
+            return
+        }
+        val dataLink = DATA_LINK.find(html)?.groupValues?.get(1)
+        if (dataLink == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=find_dataLink FAIL | http=$httpLabel url=$sourceUrl htmlLen=${html.length} " +
+                    "found=0 decrypted=0 extracted=0"
+            )
+            return
+        }
+        val parsed = AppUtils.tryParseJson<List<ServersByLang>>(dataLink)
+        if (parsed == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=parse_dataLink FAIL | http=$httpLabel url=$sourceUrl dataLinkLen=${dataLink.length} " +
+                    "sample=${dataLink.take(200)} found=0 decrypted=0 extracted=0"
+            )
+            return
+        }
+
+        val totalEmbeds = AtomicInteger(0)
+        val withLinkCount = AtomicInteger(0)
+        val decryptedCount = AtomicInteger(0)
+        val decryptFailedCount = AtomicInteger(0)
+        val extractedCount = AtomicInteger(0)
+        val trackedCallback: (ExtractorLink) -> Unit = { link ->
+            extractedCount.incrementAndGet()
+            callback(link)
+        }
+
+        parsed.amap { lang ->
+            val langName = lang.videoLanguage ?: "?"
+            totalEmbeds.addAndGet(lang.sortedEmbeds.size)
+            val serverEntries = lang.sortedEmbeds.mapNotNull { server ->
+                server.link?.let { server to it }
+            }
+            withLinkCount.addAndGet(serverEntries.size)
+            val links = serverEntries.amap { (server, encrypted) ->
+                val decrypted = decryptAES(encrypted, aesKey)
+                if (decrypted == null) {
+                    decryptFailedCount.incrementAndGet()
+                    Log.w(
+                        TAG,
+                        "EMBED69 step=decrypt FAIL | http=$httpLabel lang=$langName " +
+                            "server=${server.servername ?: "?"} encLen=${encrypted.length}"
+                    )
+                } else {
+                    decryptedCount.incrementAndGet()
+                }
+                decrypted
+            }
             if (links.isNotEmpty()) {
-                links.filterNotNull().amap {
+                links.filterNotNull().amap { decryptedUrl ->
+                    val serverEmitted = AtomicInteger(0)
                     loadServer(
                         lang.videoLanguage,
-                        it,
+                        decryptedUrl,
                         referer,
                         subtitleCallback,
-                        callback
-                    )
+                    ) { link ->
+                        serverEmitted.incrementAndGet()
+                        trackedCallback(link)
+                    }
+                    if (serverEmitted.get() == 0) {
+                        Log.w(
+                            TAG,
+                            "EMBED69 step=server EMPTY | http=$httpLabel lang=$langName url=$decryptedUrl"
+                        )
+                    }
                 }
             }
+        }
+
+        val summary = "EMBED69 step=done | http=$httpLabel url=$sourceUrl langs=${parsed.size} " +
+            "found=${totalEmbeds.get()} withLink=${withLinkCount.get()} " +
+            "decrypted=${decryptedCount.get()} decryptFailed=${decryptFailedCount.get()} " +
+            "extracted=${extractedCount.get()}"
+        if (extractedCount.get() == 0) {
+            Log.w(TAG, summary)
+        } else {
+            Log.d(TAG, summary)
         }
     }
 
@@ -87,17 +178,49 @@ object Embed69Extractor {
      * Solve the challenge (sha256(randomData + nonce) with `difficulty` leading zero nibbles) and
      * replay the page with the auth cookie the pass-challenge endpoint hands out.
      */
-    private suspend fun fetchHtml(url: String, referer: String?): String? {
+    private data class HtmlFetchResult(val html: String, val httpCode: Int)
+
+    private suspend fun fetchHtml(url: String, referer: String?): HtmlFetchResult? {
         val first = app.get(url, referer = referer)
-        val challengeJson = ANUBIS_CHALLENGE.find(first.text)?.groupValues?.get(1)
-            ?: return first.text
-        val page = AppUtils.tryParseJson<AnubisPage>(challengeJson) ?: return first.text
-        val challenge = page.challenge ?: return first.text
-        val id = challenge.id ?: return first.text
-        val randomData = challenge.randomData ?: return first.text
-        val nonce = solveAnubisNonce(randomData, page.rules?.difficulty ?: 4) ?: return null
+        val firstHtml = first.text
+        Log.d(
+            TAG,
+            "EMBED69 step=fetch_initial | http=${first.code} url=$url finalUrl=${first.url} " +
+                "len=${firstHtml.length} cookies=${first.cookies.keys}"
+        )
+        val challengeJson = ANUBIS_CHALLENGE.find(firstHtml)?.groupValues?.get(1)
+            ?: return HtmlFetchResult(firstHtml, first.code)
+        val page = AppUtils.tryParseJson<AnubisPage>(challengeJson)
+        if (page == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_parse FAIL | http=${first.code} url=$url " +
+                    "len=${challengeJson.length} sample=${challengeJson.take(200)}"
+            )
+            return HtmlFetchResult(firstHtml, first.code)
+        }
+        val challenge = page.challenge
+        val id = challenge?.id
+        val randomData = challenge?.randomData
+        if (challenge == null || id == null || randomData == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_fields FAIL | http=${first.code} url=$url " +
+                    "hasChallenge=${challenge != null} hasId=${id != null} hasRandomData=${randomData != null}"
+            )
+            return HtmlFetchResult(firstHtml, first.code)
+        }
+        val difficulty = page.rules?.difficulty ?: 4
+        val nonce = solveAnubisNonce(randomData, difficulty)
+        if (nonce == null) {
+            Log.w(TAG, "EMBED69 step=anubis_pow FAIL | http=${first.code} url=$url difficulty=$difficulty")
+            return null
+        }
         val origin = runCatching { URI(url).let { "${it.scheme}://${it.host}" } }.getOrNull()
-            ?: return null
+        if (origin == null) {
+            Log.w(TAG, "EMBED69 step=anubis_origin FAIL | http=${first.code} url=$url")
+            return null
+        }
         val query = listOf(
             "id" to id,
             "response" to sha256Hex(randomData + nonce),
@@ -113,9 +236,40 @@ object Embed69Extractor {
             cookies = first.cookies,
             allowRedirects = false,
         )
+        val changedCookieKeys = pass.cookies.filter { (k, v) -> first.cookies[k] != v }.keys
         val cookies = first.cookies + pass.cookies
-        if (cookies.isEmpty()) return null
-        return app.get(url, referer = referer, cookies = cookies).text
+        Log.d(
+            TAG,
+            "EMBED69 step=anubis_pass | http=${pass.code} url=$url " +
+                "firstCookies=${first.cookies.keys} passCookies=${pass.cookies.keys} changedCookies=$changedCookieKeys"
+        )
+        if (pass.cookies.isEmpty() || changedCookieKeys.isEmpty()) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_pass NO_CHANGED_COOKIES | http=${pass.code} url=$url " +
+                    "firstCookies=${first.cookies.keys} passCookies=${pass.cookies.keys} body=${pass.text.take(200)}"
+            )
+        }
+        if (cookies.isEmpty()) {
+            Log.w(TAG, "EMBED69 step=anubis_cookies EMPTY | http=${pass.code} url=$url")
+            return null
+        }
+        val second = app.get(url, referer = referer, cookies = cookies)
+        val secondHtml = second.text
+        if (ANUBIS_CHALLENGE.containsMatchIn(secondHtml)) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_retry STILL_CHALLENGED | http=${second.code} passHttp=${pass.code} " +
+                    "url=$url len=${secondHtml.length} cookies=${cookies.keys}"
+            )
+        } else {
+            Log.d(
+                TAG,
+                "EMBED69 step=anubis_retry OK | http=${second.code} passHttp=${pass.code} " +
+                    "url=$url len=${secondHtml.length}"
+            )
+        }
+        return HtmlFetchResult(secondHtml, second.code)
     }
 
     private data class PowMatch(val nonce: Long, val hash: ByteArray)
@@ -157,11 +311,11 @@ object Embed69Extractor {
         logTag: String = "POW",
     ): PowMatch? {
         if (difficulty !in minDifficulty..maxDifficulty) {
-            Log.w("SoloLatino", "$logTag dificultad fuera de rango: $difficulty (permitido $minDifficulty..$maxDifficulty)")
+            Log.w(TAG, "$logTag dificultad fuera de rango: $difficulty (permitido $minDifficulty..$maxDifficulty)")
             return null
         }
         if (maxNonce <= 0L || batchSize <= 0) {
-            Log.w("SoloLatino", "$logTag parámetros inválidos: max=$maxNonce batch=$batchSize")
+            Log.w(TAG, "$logTag parámetros inválidos: max=$maxNonce batch=$batchSize")
             return null
         }
 
@@ -175,7 +329,7 @@ object Embed69Extractor {
         var nonce = 0L
         while (nonce < maxNonce) {
             if (thread.isInterrupted || System.nanoTime() >= deadlineNs) {
-                Log.w("SoloLatino", "$logTag abortado en nonce=$nonce (timeout/interrupción, diff=$difficulty)")
+                Log.w(TAG, "$logTag abortado en nonce=$nonce (timeout/interrupción, diff=$difficulty)")
                 return null
             }
             val end = minOf(maxNonce, nonce + batchSize.toLong())
@@ -192,7 +346,7 @@ object Embed69Extractor {
             }
         }
 
-        Log.w("SoloLatino", "$logTag sin solución hasta nonce=$maxNonce (diff=$difficulty)")
+        Log.w(TAG, "$logTag sin solución hasta nonce=$maxNonce (diff=$difficulty)")
         return null
     }
 
@@ -237,6 +391,16 @@ object Embed69Extractor {
         return deriveAesKey(powChallenge, difficulty, powSalt)
     }
 
+    private fun describeMissingKey(script: String): String {
+        val hasLinkChallenge = scriptString(script, "LINK_CHALLENGE") != null
+        val hasLinkSalt = scriptString(script, "LINK_SALT") != null
+        val hasPowChallenge = scriptString(script, "POW_CHALLENGE") != null
+        val hasPowSalt = scriptString(script, "POW_SALT") != null
+        val hasPowDiff = scriptInt(script, "POW_DIFFICULTY") != null
+        return "LINK_CHALLENGE=$hasLinkChallenge LINK_SALT=$hasLinkSalt " +
+            "POW_CHALLENGE=$hasPowChallenge POW_SALT=$hasPowSalt POW_DIFFICULTY=$hasPowDiff"
+    }
+
     private fun sha256Bytes(input: String): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
 
@@ -256,13 +420,17 @@ object Embed69Extractor {
         url: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        var target = url
+        var lastHttpCode = -1
         try {
-            var target = url
             var response = app.get(url)
+            lastHttpCode = response.code
             val redirect = VOE_REDIRECT.find(response.text)?.groupValues?.get(1)
             if (redirect != null) {
+                Log.d(TAG, "EMBED69 voe step=redirect | http=${response.code} from=$url to=$redirect")
                 target = redirect
                 response = app.get(target)
+                lastHttpCode = response.code
             } else {
                 target = response.url
             }
@@ -271,17 +439,49 @@ object Embed69Extractor {
             if (response.text.contains("altcha-widget")) {
                 val token = response.document.selectFirst("input[name=_token]")?.attr("value")
                 val challengeUrl = response.document.selectFirst("altcha-widget")?.attr("challenge")
-                if (token.isNullOrBlank() || challengeUrl.isNullOrBlank()) return false
+                if (token.isNullOrBlank() || challengeUrl.isNullOrBlank()) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 voe step=altcha_form FAIL | http=${response.code} url=$target " +
+                            "hasToken=${!token.isNullOrBlank()} hasChallengeUrl=${!challengeUrl.isNullOrBlank()}"
+                    )
+                    return false
+                }
 
                 val challengeResponse = app.get(challengeUrl, referer = target, cookies = cookies)
+                lastHttpCode = challengeResponse.code
                 cookies = cookies + challengeResponse.cookies
                 val challengeText = challengeResponse.text
-                val solution = solveAltcha(challengeText) ?: return false
-                val parameters = ALTCHA_PARAMETERS.find(challengeText)?.groupValues?.get(1) ?: return false
-                val signature = ALTCHA_SIGNATURE.find(challengeText)?.groupValues?.get(1) ?: return false
+                val solution = solveAltcha(challengeText)
+                if (solution == null) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 voe step=altcha_solve FAIL | http=${challengeResponse.code} url=$target " +
+                            "challengeUrl=$challengeUrl body=${challengeText.take(200)}"
+                    )
+                    return false
+                }
+                val parameters = ALTCHA_PARAMETERS.find(challengeText)?.groupValues?.get(1)
+                if (parameters == null) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 voe step=altcha_params FAIL | http=${challengeResponse.code} url=$target " +
+                            "challengeUrl=$challengeUrl"
+                    )
+                    return false
+                }
+                val signature = ALTCHA_SIGNATURE.find(challengeText)?.groupValues?.get(1)
+                if (signature == null) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 voe step=altcha_signature FAIL | http=${challengeResponse.code} url=$target " +
+                            "challengeUrl=$challengeUrl"
+                    )
+                    return false
+                }
 
                 val payload = "{\"challenge\":{\"parameters\":$parameters,\"signature\":\"$signature\"}," +
-                        "\"solution\":{\"counter\":${solution.first},\"derivedKey\":\"${solution.second}\",\"time\":1}}"
+                    "\"solution\":{\"counter\":${solution.first},\"derivedKey\":\"${solution.second}\",\"time\":1}}"
                 val encodedPayload = URLEncoder.encode(
                     Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
                     "UTF-8"
@@ -297,20 +497,48 @@ object Embed69Extractor {
                     cookies = cookies,
                     data = mapOf("_token" to token, "access" to "0", "altcha" to encodedPayload)
                 )
+                lastHttpCode = response.code
+                Log.d(
+                    TAG,
+                    "EMBED69 voe step=altcha_post | http=${response.code} url=$target " +
+                        "stillAltcha=${response.text.contains("altcha-widget")}"
+                )
             }
 
+            val jsonScripts = response.document.select("script[type=application/json]")
             var configText: String? = null
-            for (element in response.document.select("script[type=application/json]")) {
+            for (element in jsonScripts) {
                 val first = AppUtils.tryParseJson<List<String>>(element.html())?.firstOrNull()
                 if (first != null) {
                     configText = first
                     break
                 }
             }
-            val config = configText?.let { decodeVoeConfig(it) } ?: return false
+            if (configText == null) {
+                Log.w(
+                    TAG,
+                    "EMBED69 voe step=config_script FAIL | http=${response.code} url=$target scripts=${jsonScripts.size}"
+                )
+                return false
+            }
+            val config = decodeVoeConfig(configText)
+            if (config == null) {
+                Log.w(
+                    TAG,
+                    "EMBED69 voe step=decode_config FAIL | http=${response.code} url=$target encodedLen=${configText.length}"
+                )
+                return false
+            }
             val hls = VOE_SOURCE.find(config)?.groupValues?.get(1)?.replace("\\/", "/")
             val direct = VOE_DIRECT.find(config)?.groupValues?.get(1)?.replace("\\/", "/")
-            val stream = hls ?: direct ?: return false
+            val stream = hls ?: direct
+            if (stream == null) {
+                Log.w(
+                    TAG,
+                    "EMBED69 voe step=extract_stream FAIL | http=${response.code} url=$target configLen=${config.length}"
+                )
+                return false
+            }
             val name = standardSourceName(lang, "Voe")
             callback(
                 newExtractorLink("Voe", name, stream) {
@@ -318,9 +546,18 @@ object Embed69Extractor {
                     this.referer = target
                 }
             )
+            Log.d(
+                TAG,
+                "EMBED69 voe step=ok | http=${response.code} url=$target " +
+                    "type=${if (hls != null) "M3U8" else "VIDEO"}"
+            )
             return true
         } catch (e: Exception) {
-            Log.d("Embed69Extractor", "voe extraction failed: ${e.message}")
+            Log.e(
+                TAG,
+                "EMBED69 voe step=exception | http=$lastHttpCode url=$target err=${e.javaClass.simpleName}: ${e.message}",
+                e
+            )
             return false
         }
     }
