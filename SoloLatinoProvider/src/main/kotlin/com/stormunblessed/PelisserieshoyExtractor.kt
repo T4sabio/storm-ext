@@ -3,11 +3,13 @@ package com.stormunblessed
 import android.util.Log
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import java.net.URLEncoder
 
 /**
@@ -19,9 +21,10 @@ import java.net.URLEncoder
  *  3. rt = _qk[1]+_qk[3]+_qk[0]+_qk[2]; tk = FNV-1a(rt+"|clk|"+qc); ao = https://sololatino.net.
  *  4. POST /s.php a=click (+ ts=1, tk)       -> unlock scan.
  *  5. POST /s.php a=1     (+ tk)             -> server list (grouped by language in langs_s).
- *  6. For each server `v`:
+ *  6. For each server `v` (sequentially against /s.php):
  *       a) POST /s.php a=click (+ v, ts=1, tk) -> unlock server.
- *       b) POST /s.php a=2     (+ v, tk)       -> {type,u|url}.
+ *       b) POST /s.php a=2     (+ v, tk)       -> {type,u|url}, emitted immediately
+ *          (iframe extractions launched in parallel within coroutineScope).
  *
  * NOTE: app.post(data = ...) already URL-encodes the form, so values are sent RAW.
  */
@@ -65,6 +68,8 @@ object PelisserieshoyExtractor {
     ) {
         try {
             loadInternal(url, subtitleCallback, callback)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "PelisserieshoyExtractor falló", e)
         }
@@ -175,76 +180,96 @@ object PelisserieshoyExtractor {
                 )
         Log.d(TAG, "servidores: $langServers")
 
-        // 5) Secuencial contra /s.php: a=click(v, ts=1) -> a=2(v) para evitar colisiones de estado
-        val resolved = mutableListOf<Triple<String, String, PlayerResolveResponse>>()
-        for ((lang, servers) in langServers) {
-            for ((serverName, serverId) in servers) {
-                try {
-                    val srvClickRes = app.post(
-                        "$MAIN_URL/s.php",
-                        headers = postHeaders,
-                        cookies = activeCookies,
-                        data = form("click", v = serverId, includeTs = true)
-                    )
-                    Log.d(
-                        TAG,
-                        "click($serverName/$lang) -> code=${srvClickRes.code} body=${srvClickRes.text.take(200)}"
-                    )
-                    activeCookies = activeCookies + srvClickRes.cookies
-
-                    val r = app.post(
-                        "$MAIN_URL/s.php",
-                        headers = postHeaders,
-                        cookies = activeCookies,
-                        data = form("2", v = serverId)
-                    )
-                    Log.d(
-                        TAG,
-                        "resolve($serverName/$lang) -> code=${r.code} body=${r.text.take(300)}"
-                    )
-                    if (r.code != 200) continue
-                    val data = r.parsedSafe<PlayerResolveResponse>() ?: continue
-                    resolved.add(Triple(lang, serverName, data))
-                } catch (e: Exception) {
-                    Log.e(TAG, "Falló la resolución de $serverName/$lang", e)
-                }
-            }
-        }
-
-        // 6) Extracción en paralelo de los enlaces ya resueltos
-        resolved.amap { (lang, serverName, resolve) ->
-            try {
-                val source = normalizeSourceServer(serverName)
-                val name = standardSourceName(lang, serverName)
-                when {
-                    resolve.type == "iframe" && !resolve.url.isNullOrBlank() -> {
-                        loadSourceNameExtractor(lang, resolve.url, url, subtitleCallback, callback)
-                    }
-                    resolve.type == "mp4" && !resolve.u.isNullOrBlank() -> {
-                        val streamUrl = resolve.u.absolute()
-                        val streamHeaders = streamHeadersFor(url, isMp4 = true)
-                        callback.invoke(
-                            newExtractorLink(source, name, streamUrl) {
-                                this.type = ExtractorLinkType.VIDEO
-                                this.referer = url
-                                this.headers = streamHeaders
-                            }
+        // 5 y 6) Secuencial contra /s.php (a=click -> a=2) para evitar colisiones de estado,
+        //        emitiendo cada enlace apenas se resuelve y lanzando los iframe en paralelo.
+        coroutineScope {
+            for ((lang, servers) in langServers) {
+                for ((serverName, serverId) in servers) {
+                    val data = try {
+                        val srvClickRes = app.post(
+                            "$MAIN_URL/s.php",
+                            headers = postHeaders,
+                            cookies = activeCookies,
+                            data = form("click", v = serverId, includeTs = true)
                         )
-                    }
-                    !resolve.u.isNullOrBlank() -> {
-                        val streamUrl = proxyUrl(resolve.u.absolute(), resolve.sig)
-                        val streamHeaders = streamHeadersFor(url, isMp4 = false)
-                        callback.invoke(
-                            newExtractorLink(source, name, streamUrl) {
-                                this.type = ExtractorLinkType.M3U8
-                                this.referer = url
-                                this.headers = streamHeaders
-                            }
+                        Log.d(
+                            TAG,
+                            "click($serverName/$lang) -> code=${srvClickRes.code} body=${srvClickRes.text.take(200)}"
                         )
+                        activeCookies = activeCookies + srvClickRes.cookies
+
+                        val r = app.post(
+                            "$MAIN_URL/s.php",
+                            headers = postHeaders,
+                            cookies = activeCookies,
+                            data = form("2", v = serverId)
+                        )
+                        Log.d(
+                            TAG,
+                            "resolve($serverName/$lang) -> code=${r.code} body=${r.text.take(300)}"
+                        )
+                        if (r.code != 200) continue
+                        r.parsedSafe<PlayerResolveResponse>() ?: continue
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Falló la resolución de $serverName/$lang", e)
+                        continue
+                    }
+
+                    try {
+                        val source = normalizeSourceServer(serverName)
+                        val name = standardSourceName(lang, serverName)
+                        val iframeUrl = data.url?.takeIf { it.isNotBlank() }
+                        val directPath = data.u?.takeIf { it.isNotBlank() }
+
+                        when {
+                            data.type == "iframe" && iframeUrl != null -> {
+                                launch {
+                                    try {
+                                        loadSourceNameExtractor(
+                                            lang,
+                                            iframeUrl,
+                                            url,
+                                            subtitleCallback,
+                                            callback
+                                        )
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
+                                    }
+                                }
+                            }
+                            data.type == "mp4" && directPath != null -> {
+                                val streamUrl = directPath.absolute()
+                                val streamHeaders = streamHeadersFor(url, isMp4 = true)
+                                callback.invoke(
+                                    newExtractorLink(source, name, streamUrl) {
+                                        this.type = ExtractorLinkType.VIDEO
+                                        this.referer = url
+                                        this.headers = streamHeaders
+                                    }
+                                )
+                            }
+                            directPath != null -> {
+                                val streamUrl = proxyUrl(directPath.absolute(), data.sig)
+                                val streamHeaders = streamHeadersFor(url, isMp4 = false)
+                                callback.invoke(
+                                    newExtractorLink(source, name, streamUrl) {
+                                        this.type = ExtractorLinkType.M3U8
+                                        this.referer = url
+                                        this.headers = streamHeaders
+                                    }
+                                )
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
             }
         }
     }
