@@ -19,6 +19,7 @@ import javax.crypto.Cipher
 import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlinx.coroutines.CancellationException
 
 object Embed69Extractor {
     private const val TAG = "SoloLatino"
@@ -552,6 +553,8 @@ object Embed69Extractor {
                     "type=${if (hls != null) "M3U8" else "VIDEO"}"
             )
             return true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(
                 TAG,

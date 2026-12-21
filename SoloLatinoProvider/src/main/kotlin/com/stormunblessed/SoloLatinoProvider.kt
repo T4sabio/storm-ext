@@ -7,7 +7,7 @@ import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.net.URLDecoder
 import android.util.Log
-
+import kotlinx.coroutines.CancellationException
 
 class SoloLatinoProvider : MainAPI() {
     override var mainUrl = "https://sololatino.net"
@@ -393,7 +393,7 @@ class SoloLatinoProvider : MainAPI() {
                 put("Sec-Fetch-Mode", "cors")
                 put("Sec-Fetch-Site", "same-origin")
             }
-            val csrfCookies = runCatching {
+            val csrfCookies = try {
                 val res = app.get(
                     "$mainUrl/sanctum/csrf-cookie",
                     headers = csrfHeaders,
@@ -402,9 +402,12 @@ class SoloLatinoProvider : MainAPI() {
                 res.headers["Date"]?.let { clockOffsetMs = parseServerSkewMs(it) }
                 Log.d("SoloLatino", "LINKS csrf code=${res.code} keys=${res.cookies.keys} skewMs=$clockOffsetMs")
                 res.cookies
-            }.onFailure {
-                Log.e("SoloLatino", "LINKS csrf err: ${it.javaClass.simpleName}: ${it.message}")
-            }.getOrDefault(emptyMap())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SoloLatino", "LINKS csrf err: ${e.javaClass.simpleName}: ${e.message}")
+                emptyMap()
+            }
             docRes.cookies + csrfCookies
         }
 
@@ -450,7 +453,7 @@ class SoloLatinoProvider : MainAPI() {
 
         langGroups.forEach { (groupLang, buttons) ->
             buttons.amap { btn ->
-                runCatching {
+                try {
                     val serverName = btn.text().trim()
                     val directUrl = btn.attr("data-resolved-url").takeIf { it.isNotBlank() }
                     val directType = btn.attr("data-resolved-type").takeIf { it.isNotBlank() }
@@ -459,13 +462,13 @@ class SoloLatinoProvider : MainAPI() {
                     val resolvedType: String
 
                     if (directUrl != null) {
-                        resolvedUrl = normalizeUrl(directUrl) ?: return@runCatching
+                        resolvedUrl = normalizeUrl(directUrl) ?: return@amap
                         resolvedType = directType ?: "iframe"
                     } else {
                         val token = btn.attr("data-player-token")
                         if (token.isBlank()) {
                             Log.d("SoloLatino", "LINKS skip btn='$serverName': sin url ni token")
-                            return@runCatching
+                            return@amap
                         }
                         val slRender = computeSlRender(token, currentOffsetMs)
                         val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
@@ -479,8 +482,8 @@ class SoloLatinoProvider : MainAPI() {
                             "SoloLatino",
                             "LINKS post code=${postRes.code} btn='$serverName' sl=$slRender body=${postRes.text.take(400)}"
                         )
-                        val response = postRes.parsedSafe<PlayerResponse>() ?: return@runCatching
-                        resolvedUrl = normalizeUrl(response.url) ?: return@runCatching
+                        val response = postRes.parsedSafe<PlayerResponse>() ?: return@amap
+                        resolvedUrl = normalizeUrl(response.url) ?: return@amap
                         resolvedType = response.type
                     }
 
@@ -494,14 +497,17 @@ class SoloLatinoProvider : MainAPI() {
                         subtitleCallback,
                         trackedCallback
                     )
-                }.onFailure {
-                    Log.e("SoloLatino", "LINKS err btn='${btn.text()}': ${it.javaClass.simpleName}: ${it.message}")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("SoloLatino", "LINKS err btn='${btn.text()}': ${e.javaClass.simpleName}: ${e.message}")
+                    Unit
                 }
             }
         }
 
         if (totalButtons == 0 && lazyEmbedToken != null) {
-            runCatching {
+            try {
                 val slRender = computeSlRender(lazyEmbedToken, currentOffsetMs)
                 val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
                 val postRes = app.post(
@@ -511,19 +517,23 @@ class SoloLatinoProvider : MainAPI() {
                     json = mapOf("t" to lazyEmbedToken)
                 )
                 Log.d("SoloLatino", "LINKS lazyEmbed code=${postRes.code} body=${postRes.text.take(400)}")
-                val response = postRes.parsedSafe<PlayerResponse>() ?: return@runCatching
-                val resolvedUrl = normalizeUrl(response.url) ?: return@runCatching
-                dispatchResolvedLink(
-                    lang,
-                    name,
-                    resolvedUrl,
-                    response.type,
-                    data,
-                    subtitleCallback,
-                    trackedCallback
-                )
-            }.onFailure {
-                Log.e("SoloLatino", "LINKS lazyEmbed err: ${it.javaClass.simpleName}: ${it.message}")
+                val response = postRes.parsedSafe<PlayerResponse>()
+                val resolvedUrl = response?.let { normalizeUrl(it.url) }
+                if (response != null && resolvedUrl != null) {
+                    dispatchResolvedLink(
+                        lang,
+                        name,
+                        resolvedUrl,
+                        response.type,
+                        data,
+                        subtitleCallback,
+                        trackedCallback
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SoloLatino", "LINKS lazyEmbed err: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
 
@@ -532,19 +542,22 @@ class SoloLatinoProvider : MainAPI() {
     }
 
     suspend fun fetchMetadataFromServer(): MetadataSyncResult? {
-        return runCatching {
+        return try {
             val url = "$mainUrl/peliculas"
             val res = app.get(url, headers = browserHeaders)
             Log.d("SoloLatino", "METADATA fetch code=${res.code} url=$url")
-            if (res.code !in 200..299) return@runCatching null
+            if (res.code !in 200..299) return null
             val genres = SoloLatinoSectionStore.parseGenresFromDocument(res.document)
             val platforms = SoloLatinoSectionStore.parsePlatformsFromDocument(res.document)
             Log.d("SoloLatino", "METADATA parsed genres=${genres.size} platforms=${platforms.size}")
             MetadataSyncResult(genres = genres, platforms = platforms)
                 .takeIf { it.genres.isNotEmpty() || it.platforms.isNotEmpty() }
-        }.onFailure {
-            Log.e("SoloLatino", "METADATA fetch err: ${it.javaClass.simpleName}: ${it.message}")
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e("SoloLatino", "METADATA fetch err: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
     }
 }
 

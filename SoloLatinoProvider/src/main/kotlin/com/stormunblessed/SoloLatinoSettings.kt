@@ -31,6 +31,7 @@ import android.widget.Toast
 import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.mainPageOf
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -93,10 +94,10 @@ object SoloLatinoSectionStore {
     var isFetchingMetadata: Boolean = false
 
     val sortOptions: List<Pair<String, String>> = listOf(
-        "popular" to "popular (Más popular)",
-        "updated" to "updated (Más reciente)",
-        "rating" to "rating (Mejor nota)",
-        "az" to "az (Alfabético A-Z)",
+        "popular" to "Más popular",
+        "updated" to "Más reciente",
+        "rating" to "Mejor nota",
+        "az" to "A-Z",
     )
 
     private val validSortKeys: Set<String> = sortOptions.map { it.first }.toSet()
@@ -657,13 +658,22 @@ object SoloLatinoSettingsDialog {
         val mainHandler = Handler(Looper.getMainLooper())
 
         CoroutineScope(Dispatchers.IO).launch {
+            var wasCancelled = false
             val fetched = try {
                 loader()
+            } catch (e: CancellationException) {
+                wasCancelled = true
+                throw e
             } catch (e: Exception) {
                 Log.e("SoloLatino", "METADATA refresh err", e)
                 null
             } finally {
                 SoloLatinoSectionStore.isFetchingMetadata = false
+                if (wasCancelled) {
+                    mainHandler.post {
+                        if (isDialogShowing()) setLoading(false)
+                    }
+                }
             }
             val savedGenres = if (fetched != null && fetched.genres.isNotEmpty()) {
                 SoloLatinoSectionStore.saveGenres(fetched.genres, markInitialSynced = true)
@@ -857,7 +867,10 @@ object SoloLatinoSettingsDialog {
         var lastNota = current.nota.coerceIn(0, 9)
         var lastSort = current.sort
 
+        var suppressAutoEnable = false
+
         fun syncPreviewAndAutoEnable() {
+            if (suppressAutoEnable) return
             val draft = buildDraft()
             val changed = draft.genero != lastGenero ||
                 draft.year != lastYear ||
@@ -867,6 +880,7 @@ object SoloLatinoSettingsDialog {
                 lastGenero = draft.genero
                 lastYear = draft.year
                 lastNota = draft.nota
+                lastSort = draft.sort
                 if (!enabledCheck.isChecked) {
                     enabledCheck.isChecked = true
                     return
@@ -944,7 +958,9 @@ object SoloLatinoSettingsDialog {
             )
         }
 
-        enabledCheck.setOnCheckedChangeListener { _, _ -> updatePreview() }
+        enabledCheck.setOnCheckedChangeListener { _, _ ->
+            if (!suppressAutoEnable) updatePreview()
+        }
         generoSpinner.onItemSelectedListener = itemListener
         yearInput.addTextChangedListener(watcher)
         notaSpinner.onItemSelectedListener = itemListener
@@ -981,15 +997,20 @@ object SoloLatinoSettingsDialog {
         createdDialog.show()
 
         createdDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-            lastGenero = ""
-            lastYear = 0
-            lastNota = 0
-            lastSort = "popular"
-            enabledCheck.isChecked = false
-            generoSpinner.setSelection(0)
-            yearInput.setText("0")
-            notaSpinner.setSelection(0)
-            sortSpinner.setSelection(0)
+            suppressAutoEnable = true
+            try {
+                lastGenero = ""
+                lastYear = 0
+                lastNota = 0
+                lastSort = "popular"
+                enabledCheck.isChecked = false
+                generoSpinner.setSelection(0)
+                yearInput.setText("0")
+                notaSpinner.setSelection(0)
+                sortSpinner.setSelection(0)
+            } finally {
+                suppressAutoEnable = false
+            }
             updatePreview()
             Toast.makeText(
                 context,
