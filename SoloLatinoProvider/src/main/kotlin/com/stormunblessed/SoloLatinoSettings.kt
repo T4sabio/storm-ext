@@ -852,15 +852,38 @@ object SoloLatinoSettingsDialog {
             }
         }
 
+        var lastGenero = current.genero
+        var lastYear = current.year
+        var lastNota = current.nota.coerceIn(0, 9)
+        var lastSort = current.sort
+
+        fun syncPreviewAndAutoEnable() {
+            val draft = buildDraft()
+            val changed = draft.genero != lastGenero ||
+                draft.year != lastYear ||
+                draft.nota != lastNota ||
+                draft.sort != lastSort
+            if (changed) {
+                lastGenero = draft.genero
+                lastYear = draft.year
+                lastNota = draft.nota
+                if (!enabledCheck.isChecked) {
+                    enabledCheck.isChecked = true
+                    return
+                }
+            }
+            updatePreview()
+        }
+
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-            override fun afterTextChanged(s: Editable?) = updatePreview()
+            override fun afterTextChanged(s: Editable?) = syncPreviewAndAutoEnable()
         }
 
         val itemListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                updatePreview()
+                syncPreviewAndAutoEnable()
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
@@ -883,7 +906,9 @@ object SoloLatinoSettingsDialog {
                         currentGenres = SoloLatinoSectionStore.getGenres().toMutableList()
                         generoSpinner.adapter = makeGenreAdapter(currentGenres)
                         val newIdx = currentGenres.indexOfFirst { it.value == previousSlug }
-                        generoSpinner.setSelection(newIdx.coerceAtLeast(0))
+                        val targetIdx = newIdx.coerceAtLeast(0)
+                        lastGenero = currentGenres.getOrElse(targetIdx) { GenreOption("", "") }.value
+                        generoSpinner.setSelection(targetIdx, false)
                         updateGenresMetaText()
                         updatePreview()
                         val realCount = currentGenres.count { it.value.isNotBlank() }
@@ -956,6 +981,10 @@ object SoloLatinoSettingsDialog {
         createdDialog.show()
 
         createdDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            lastGenero = ""
+            lastYear = 0
+            lastNota = 0
+            lastSort = "popular"
             enabledCheck.isChecked = false
             generoSpinner.setSelection(0)
             yearInput.setText("0")
