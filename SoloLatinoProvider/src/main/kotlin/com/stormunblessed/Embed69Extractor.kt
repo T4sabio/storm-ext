@@ -32,6 +32,8 @@ object Embed69Extractor {
     private const val TAG = "SoloLatino"
     private const val MAX_ALTCHA_ATTEMPTS = 1024
     private const val ALTCHA_TIMEOUT_MS = 20_000L
+    private const val MAX_ALTCHA_COST = 100_000
+    private const val MAX_ALTCHA_KEY_LENGTH = 128
     private val VOE_REDIRECT = Regex("""window\.location\.href\s*=\s*'([^']+)'""")
     private val ALTCHA_PARAMETERS = Regex(""""parameters"\s*:\s*(\{[^{}]*\})""")
     private val ALTCHA_SIGNATURE = Regex(""""signature"\s*:\s*"([^"]+)"""")
@@ -642,9 +644,43 @@ object Embed69Extractor {
             val saltHex = ALTCHA_SALT.find(challengeText)?.groupValues?.get(1) ?: return null
             val prefix = ALTCHA_KEY_PREFIX.find(challengeText)?.groupValues?.get(1)?.lowercase()
                 ?: return null
-            val cost = ALTCHA_COST.find(challengeText)?.groupValues?.get(1)?.toIntOrNull() ?: return null
-            val keyLength = ALTCHA_KEY_LENGTH.find(challengeText)?.groupValues?.get(1)?.toIntOrNull() ?: 32
-            if (prefix.isEmpty() || cost <= 0 || keyLength <= 0) return null
+            val costRaw = ALTCHA_COST.find(challengeText)?.groupValues?.get(1) ?: return null
+            val cost = costRaw.toIntOrNull()
+            if (cost == null || cost !in 1..MAX_ALTCHA_COST) {
+                Log.w(
+                    TAG,
+                    "ALTCHA cost fuera de rango: $costRaw (permitido 1..$MAX_ALTCHA_COST)"
+                )
+                return null
+            }
+
+            val keyLengthMatch = ALTCHA_KEY_LENGTH.find(challengeText)
+            val keyLength = if (keyLengthMatch == null) {
+                32
+            } else {
+                keyLengthMatch.groupValues[1].toIntOrNull() ?: run {
+                    Log.w(
+                        TAG,
+                        "ALTCHA keyLength inválido: ${keyLengthMatch.groupValues[1]}"
+                    )
+                    return null
+                }
+            }
+            if (keyLength !in 1..MAX_ALTCHA_KEY_LENGTH) {
+                Log.w(
+                    TAG,
+                    "ALTCHA keyLength fuera de rango: $keyLength (permitido 1..$MAX_ALTCHA_KEY_LENGTH)"
+                )
+                return null
+            }
+
+            if (prefix.isEmpty() || prefix.length > keyLength * 2) {
+                Log.w(
+                    TAG,
+                    "ALTCHA keyPrefix inválido (len=${prefix.length}, keyLength=$keyLength)"
+                )
+                return null
+            }
             val nonce = hexToBytes(nonceHex) ?: return null
             val salt = hexToBytes(saltHex) ?: return null
 
@@ -709,6 +745,14 @@ object Embed69Extractor {
         thread: Thread = Thread.currentThread(),
         checkCancelled: (() -> Unit)? = null,
     ): ByteArray? {
+        if (iterations !in 1..MAX_ALTCHA_COST || keyLength !in 1..MAX_ALTCHA_KEY_LENGTH) {
+            Log.w(
+                TAG,
+                "PBKDF2 parámetros fuera de rango: iterations=$iterations keyLength=$keyLength " +
+                    "(permitido iter=1..$MAX_ALTCHA_COST, keyLength=1..$MAX_ALTCHA_KEY_LENGTH)"
+            )
+            return null
+        }
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(password, "HmacSHA256"))
         val hashLength = 32
@@ -765,13 +809,25 @@ object Embed69Extractor {
     }
 
     private fun decodeBase64(value: String): ByteArray? {
+        val cleaned = value
+            .filter { !it.isWhitespace() }
+            .replace('-', '+')
+            .replace('_', '/')
+        val unpadded = cleaned.trimEnd('=')
+        if (
+            unpadded.isEmpty() ||
+            unpadded.contains('=') ||
+            cleaned.length - unpadded.length > 2
+        ) {
+            return null
+        }
+        val padded = when (unpadded.length % 4) {
+            0 -> unpadded
+            2 -> "$unpadded=="
+            3 -> "$unpadded="
+            else -> return null
+        }
         return try {
-            val cleaned = value.filter { !it.isWhitespace() }
-            val padded = when (cleaned.length % 4) {
-                2 -> cleaned + "=="
-                3 -> cleaned + "="
-                else -> cleaned
-            }
             Base64.decode(padded, Base64.DEFAULT)
         } catch (e: Exception) {
             null
@@ -825,12 +881,19 @@ object Embed69Extractor {
     }
     fun decryptAES(encryptedBase64: String, aesKey: ByteArray): String? {
         return try {
-            // Links are JSON-escaped in the page (`\/`), so keep only base64 characters.
+            // Links are JSON-escaped in the page (`\/`), so keep only base64/base64url characters.
             val cleaned = encryptedBase64.filter {
                 it.isLetterOrDigit() || it == '+' || it == '/' || it == '=' || it == '-' || it == '_'
             }
-            val raw = Base64.decode(cleaned, Base64.DEFAULT)
-            if (raw.size <= 16) return null
+            val raw = decodeBase64(cleaned)
+            if (raw == null) {
+                Log.w(TAG, "EMBED69 decryptAES: Base64 inválido (len=${cleaned.length})")
+                return null
+            }
+            if (raw.size <= 16) {
+                Log.w(TAG, "EMBED69 decryptAES: payload demasiado corto (bytes=${raw.size})")
+                return null
+            }
             val iv = raw.copyOfRange(0, 16)
             val ciphertext = raw.copyOfRange(16, raw.size)
             val keyBytes = aesKey.copyOfRange(0, 32)
@@ -840,6 +903,7 @@ object Embed69Extractor {
             val decrypted = cipher.doFinal(ciphertext)
             String(decrypted, Charsets.UTF_8).replace("`", "").trim()
         } catch (e: Exception) {
+            Log.w(TAG, "EMBED69 decryptAES err: ${e.javaClass.simpleName}: ${e.message}")
             null
         }
     }

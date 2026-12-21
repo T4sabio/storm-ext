@@ -31,7 +31,6 @@ import android.widget.Toast
 import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.mainPageOf
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -40,6 +39,14 @@ import org.jsoup.nodes.Document
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import android.app.Activity
+import android.app.Application
+import android.content.ContextWrapper
+import android.os.Bundle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
+import java.lang.ref.WeakReference
 
 data class SectionItem(
     val name: String,
@@ -94,10 +101,10 @@ object SoloLatinoSectionStore {
     var isFetchingMetadata: Boolean = false
 
     val sortOptions: List<Pair<String, String>> = listOf(
-        "popular" to "Más popular",
-        "updated" to "Más reciente",
-        "rating" to "Mejor nota",
-        "az" to "A-Z",
+        "popular" to "popular (Más popular)",
+        "updated" to "updated (Más reciente)",
+        "rating" to "rating (Mejor nota)",
+        "az" to "az (Alfabético A-Z)",
     )
 
     private val validSortKeys: Set<String> = sortOptions.map { it.first }.toSet()
@@ -426,6 +433,7 @@ object SoloLatinoSectionStore {
     private fun todayKey(): String =
         SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
+    @Synchronized
     fun getRemainingManualMetadataUpdates(): Int {
         val p = prefs ?: return MAX_MANUAL_METADATA_UPDATES_PER_DAY
         val storedDate = p.getString(KEY_METADATA_MANUAL_DATE, "").orEmpty()
@@ -434,6 +442,7 @@ object SoloLatinoSectionStore {
         return (MAX_MANUAL_METADATA_UPDATES_PER_DAY - used).coerceAtLeast(0)
     }
 
+    @Synchronized
     fun consumeManualMetadataUpdate(): Boolean {
         val p = prefs ?: return false
         val today = todayKey()
@@ -631,19 +640,180 @@ object SoloLatinoSettingsDialog {
             .show()
     }
 
+    private fun findActivity(context: Context?): Activity? {
+        var current = context
+        var depth = 0
+        while (current is ContextWrapper && depth < 16) {
+            if (current is Activity) return current
+            current = current.baseContext
+            depth++
+        }
+        return current as? Activity
+    }
+
+    private class SyncUiCallbacks(
+        @Volatile var setLoading: ((Boolean) -> Unit)?,
+        @Volatile var onComplete: ((Boolean, Boolean, MetadataSyncResult?) -> Unit)?,
+    ) {
+        fun clear() {
+            setLoading = null
+            onComplete = null
+        }
+    }
+
+    private class DialogSyncController(
+        context: Context,
+        dialog: AlertDialog,
+    ) {
+        private val lock = Any()
+        private val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val dialogRef = WeakReference(dialog)
+        private val activityRef = findActivity(context)?.let { WeakReference(it) }
+        private val applicationRef = activityRef?.get()?.application?.let { WeakReference(it) }
+        private var activeCallbacks: SyncUiCallbacks? = null
+        private var pendingUiRunnable: Runnable? = null
+
+        @Volatile
+        private var released = false
+
+        private val lifecycleCallbacks = object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(a: Activity) = Unit
+            override fun onActivityResumed(a: Activity) = Unit
+            override fun onActivityPaused(a: Activity) = Unit
+            override fun onActivityStopped(a: Activity) = Unit
+            override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(a: Activity) {
+                if (a === activityRef?.get()) {
+                    dismissAndRelease()
+                }
+            }
+        }
+
+        init {
+            if (activityRef?.get() != null) {
+                applicationRef?.get()?.registerActivityLifecycleCallbacks(lifecycleCallbacks)
+            }
+            dialog.setOnDismissListener {
+                release()
+            }
+        }
+
+        fun attachCallbacks(callbacks: SyncUiCallbacks): Boolean = synchronized(lock) {
+            if (released || !isAliveUnsafe()) {
+                callbacks.clear()
+                return false
+            }
+            activeCallbacks?.clear()
+            activeCallbacks = callbacks
+            true
+        }
+
+        fun finishCallbacks(callbacks: SyncUiCallbacks) {
+            synchronized(lock) {
+                if (activeCallbacks === callbacks) {
+                    activeCallbacks = null
+                }
+            }
+            callbacks.clear()
+        }
+
+        fun postIfAlive(action: (SyncUiCallbacks) -> Unit): Boolean {
+            val runnable = Runnable {
+                val cbToRun: SyncUiCallbacks?
+                val cbToClear: SyncUiCallbacks?
+                synchronized(lock) {
+                    pendingUiRunnable = null
+                    if (!released && isAliveUnsafe()) {
+                        cbToRun = activeCallbacks
+                        cbToClear = null
+                    } else {
+                        cbToRun = null
+                        cbToClear = activeCallbacks
+                        activeCallbacks = null
+                    }
+                }
+                cbToClear?.clear()
+                if (cbToRun == null) return@Runnable
+                try {
+                    action(cbToRun)
+                } finally {
+                    finishCallbacks(cbToRun)
+                }
+            }
+            return synchronized(lock) {
+                if (released || !isAliveUnsafe()) {
+                    false
+                } else {
+                    pendingUiRunnable?.let { mainHandler.removeCallbacks(it) }
+                    pendingUiRunnable = runnable
+                    val ok = mainHandler.post(runnable)
+                    if (!ok) pendingUiRunnable = null
+                    ok
+                }
+            }
+        }
+
+        fun isAlive(): Boolean = synchronized(lock) {
+            !released && isAliveUnsafe()
+        }
+
+        private fun isAliveUnsafe(): Boolean {
+            val dlg = dialogRef.get() ?: return false
+            if (!dlg.isShowing) return false
+            val act = activityRef?.get() ?: return true
+            if (act.isFinishing) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && act.isDestroyed) {
+                return false
+            }
+            return true
+        }
+
+        private fun dismissAndRelease() {
+            val dlg = dialogRef.get()
+            if (dlg != null && dlg.isShowing) {
+                runCatching { dlg.dismiss() }
+            }
+            release()
+        }
+
+        fun release() {
+            val cbToClear: SyncUiCallbacks?
+            val runnableToRemove: Runnable?
+            synchronized(lock) {
+                if (released) return
+                released = true
+                cbToClear = activeCallbacks
+                activeCallbacks = null
+                runnableToRemove = pendingUiRunnable
+                pendingUiRunnable = null
+            }
+            cbToClear?.clear()
+            runnableToRemove?.let { mainHandler.removeCallbacks(it) }
+            job.cancel()
+            applicationRef?.get()?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
+            dialogRef.clear()
+            activityRef?.clear()
+            applicationRef?.clear()
+        }
+    }
+
     private fun runManualMetadataSync(
         context: Context,
+        controller: DialogSyncController,
         fetchMetadata: (suspend () -> MetadataSyncResult?)?,
-        isDialogShowing: () -> Boolean,
         setLoading: (Boolean) -> Unit,
         onComplete: (savedGenres: Boolean, savedPlatforms: Boolean, result: MetadataSyncResult?) -> Unit,
     ) {
         val loader = fetchMetadata ?: return
+        if (!controller.isAlive()) return
         if (SoloLatinoSectionStore.isFetchingMetadata) {
             Toast.makeText(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT).show()
             return
         }
-        if (!SoloLatinoSectionStore.consumeManualMetadataUpdate()) {
+        if (SoloLatinoSectionStore.getRemainingManualMetadataUpdates() <= 0) {
             setLoading(false)
             Toast.makeText(
                 context,
@@ -653,42 +823,56 @@ object SoloLatinoSettingsDialog {
             return
         }
 
+        val callbacks = SyncUiCallbacks(setLoading = setLoading, onComplete = onComplete)
+        if (!controller.attachCallbacks(callbacks)) return
+
         SoloLatinoSectionStore.isFetchingMetadata = true
         setLoading(true)
-        val mainHandler = Handler(Looper.getMainLooper())
 
-        CoroutineScope(Dispatchers.IO).launch {
-            var wasCancelled = false
-            val fetched = try {
-                loader()
-            } catch (e: CancellationException) {
-                wasCancelled = true
-                throw e
-            } catch (e: Exception) {
-                Log.e("SoloLatino", "METADATA refresh err", e)
-                null
+        controller.scope.launch {
+            var fetched: MetadataSyncResult? = null
+            var savedGenres = false
+            var savedPlatforms = false
+            var shouldPostUi = false
+            try {
+                fetched = try {
+                    loader()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e("SoloLatino", "METADATA refresh err", e)
+                    null
+                }
+                ensureActive()
+                if (fetched != null && fetched.genres.isNotEmpty()) {
+                    savedGenres = SoloLatinoSectionStore.saveGenres(
+                        fetched.genres,
+                        markInitialSynced = true
+                    )
+                }
+                if (fetched != null && fetched.platforms.isNotEmpty()) {
+                    savedPlatforms = SoloLatinoSectionStore.savePlatforms(
+                        fetched.platforms,
+                        markInitialSynced = true
+                    )
+                }
+                if (savedGenres || savedPlatforms) {
+                    SoloLatinoSectionStore.consumeManualMetadataUpdate()
+                }
+                shouldPostUi = true
             } finally {
                 SoloLatinoSectionStore.isFetchingMetadata = false
-                if (wasCancelled) {
-                    mainHandler.post {
-                        if (isDialogShowing()) setLoading(false)
-                    }
+                if (!shouldPostUi) {
+                    controller.finishCallbacks(callbacks)
                 }
             }
-            val savedGenres = if (fetched != null && fetched.genres.isNotEmpty()) {
-                SoloLatinoSectionStore.saveGenres(fetched.genres, markInitialSynced = true)
-            } else {
-                false
+            ensureActive()
+            val posted = controller.postIfAlive { cb ->
+                cb.setLoading?.invoke(false)
+                cb.onComplete?.invoke(savedGenres, savedPlatforms, fetched)
             }
-            val savedPlatforms = if (fetched != null && fetched.platforms.isNotEmpty()) {
-                SoloLatinoSectionStore.savePlatforms(fetched.platforms, markInitialSynced = true)
-            } else {
-                false
-            }
-            mainHandler.post {
-                if (!isDialogShowing()) return@post
-                setLoading(false)
-                onComplete(savedGenres, savedPlatforms, fetched)
+            if (!posted) {
+                controller.finishCallbacks(callbacks)
             }
         }
     }
@@ -866,7 +1050,6 @@ object SoloLatinoSettingsDialog {
         var lastYear = current.year
         var lastNota = current.nota.coerceIn(0, 9)
         var lastSort = current.sort
-
         var suppressAutoEnable = false
 
         fun syncPreviewAndAutoEnable() {
@@ -902,13 +1085,14 @@ object SoloLatinoSettingsDialog {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
-        var dialogRef: AlertDialog? = null
+        var syncController: DialogSyncController? = null
 
         refreshBtn.setOnClickListener {
+            val controller = syncController ?: return@setOnClickListener
             runManualMetadataSync(
                 context = context,
                 fetchMetadata = fetchMetadata,
-                isDialogShowing = { dialogRef?.isShowing == true },
+                controller = controller,
                 setLoading = { loading ->
                     configureRefreshButton(refreshBtn, fetchMetadata != null, loading)
                 },
@@ -950,7 +1134,7 @@ object SoloLatinoSettingsDialog {
                     } else {
                         Toast.makeText(
                             context,
-                            "No se pudo actualizar desde la web (se mantienen las listas actuales).",
+                            "No se pudo actualizar desde la web (se mantienen las listas actuales y no se consumió tu cuota).",
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -958,9 +1142,7 @@ object SoloLatinoSettingsDialog {
             )
         }
 
-        enabledCheck.setOnCheckedChangeListener { _, _ ->
-            if (!suppressAutoEnable) updatePreview()
-        }
+        enabledCheck.setOnCheckedChangeListener { _, _ -> updatePreview() }
         generoSpinner.onItemSelectedListener = itemListener
         yearInput.addTextChangedListener(watcher)
         notaSpinner.onItemSelectedListener = itemListener
@@ -992,9 +1174,9 @@ object SoloLatinoSettingsDialog {
             .setNeutralButton("Restablecer", null)
             .setPositiveButton("Guardar", null)
             .create()
-        dialogRef = createdDialog
 
         createdDialog.show()
+        syncController = DialogSyncController(context, createdDialog)
 
         createdDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             suppressAutoEnable = true
@@ -1003,11 +1185,11 @@ object SoloLatinoSettingsDialog {
                 lastYear = 0
                 lastNota = 0
                 lastSort = "popular"
-                enabledCheck.isChecked = false
-                generoSpinner.setSelection(0)
+                generoSpinner.setSelection(0, false)
+                notaSpinner.setSelection(0, false)
+                sortSpinner.setSelection(0, false)
                 yearInput.setText("0")
-                notaSpinner.setSelection(0)
-                sortSpinner.setSelection(0)
+                enabledCheck.isChecked = false
             } finally {
                 suppressAutoEnable = false
             }
@@ -1413,13 +1595,14 @@ object SoloLatinoSettingsDialog {
             }
         }
 
-        var dialogRef: AlertDialog? = null
+        var syncController: DialogSyncController? = null
 
         refreshBtn.setOnClickListener {
+            val controller = syncController ?: return@setOnClickListener
             runManualMetadataSync(
                 context = context,
                 fetchMetadata = fetchMetadata,
-                isDialogShowing = { dialogRef?.isShowing == true },
+                controller = controller,
                 setLoading = { loading ->
                     configureRefreshButton(refreshBtn, fetchMetadata != null, loading)
                 },
@@ -1448,7 +1631,7 @@ object SoloLatinoSettingsDialog {
                     } else {
                         Toast.makeText(
                             context,
-                            "No se pudo actualizar desde la web (se mantienen las listas actuales).",
+                            "No se pudo actualizar desde la web (se mantienen las listas actuales y no se consumió tu cuota).",
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -1471,9 +1654,10 @@ object SoloLatinoSettingsDialog {
             .setNegativeButton("Cancelar", null)
             .setPositiveButton("Agregar", null)
             .create()
-        dialogRef = createdDialog
 
         createdDialog.show()
+        syncController = DialogSyncController(context, createdDialog)
+
         createdDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             val toAdd = platforms.filter {
                 val key = it.url.lowercase()
