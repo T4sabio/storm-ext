@@ -118,14 +118,94 @@ object Embed69Extractor {
         return app.get(url, referer = referer, cookies = cookies).text
     }
 
-    private fun solveAnubisNonce(randomData: String, difficulty: Int): String? {
-        val prefix = "0".repeat(difficulty.coerceIn(1, 16))
-        var nonce = 0L
-        while (nonce < MAX_ANUBIS_NONCE) {
-            if (sha256Hex(randomData + nonce).startsWith(prefix)) return nonce.toString()
-            nonce++
+    private data class PowMatch(val nonce: Long, val hash: ByteArray)
+
+    private fun hasLeadingZeroHex(hash: ByteArray, difficulty: Int): Boolean {
+        val fullBytes = difficulty ushr 1
+        for (i in 0 until fullBytes) {
+            if (hash[i].toInt() != 0) return false
         }
+        return if ((difficulty and 1) == 1) {
+            (hash[fullBytes].toInt() and 0xF0) == 0
+        } else {
+            true
+        }
+    }
+
+    private fun writeAsciiNonce(nonce: Long, buf: ByteArray): Int {
+        if (nonce == 0L) {
+            buf[buf.lastIndex] = '0'.code.toByte()
+            return buf.lastIndex
+        }
+        var n = nonce
+        var pos = buf.size
+        while (n > 0L) {
+            buf[--pos] = ('0'.code + (n % 10L).toInt()).toByte()
+            n /= 10L
+        }
+        return pos
+    }
+
+    private fun findPowMatch(
+        challenge: String,
+        difficulty: Int,
+        minDifficulty: Int = 1,
+        maxDifficulty: Int = 5,
+        maxNonce: Long = MAX_ANUBIS_NONCE,
+        timeoutMs: Long = 15_000L,
+        batchSize: Int = 16_384,
+        logTag: String = "POW",
+    ): PowMatch? {
+        if (difficulty !in minDifficulty..maxDifficulty) {
+            Log.w("SoloLatino", "$logTag dificultad fuera de rango: $difficulty (permitido $minDifficulty..$maxDifficulty)")
+            return null
+        }
+        if (maxNonce <= 0L || batchSize <= 0) {
+            Log.w("SoloLatino", "$logTag parámetros inválidos: max=$maxNonce batch=$batchSize")
+            return null
+        }
+
+        val digest = MessageDigest.getInstance("SHA-256")
+        val challengeBytes = challenge.toByteArray(Charsets.UTF_8)
+        val nonceBuf = ByteArray(20)
+        val hash = ByteArray(32)
+        val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+        val thread = Thread.currentThread()
+
+        var nonce = 0L
+        while (nonce < maxNonce) {
+            if (thread.isInterrupted || System.nanoTime() >= deadlineNs) {
+                Log.w("SoloLatino", "$logTag abortado en nonce=$nonce (timeout/interrupción, diff=$difficulty)")
+                return null
+            }
+            val end = minOf(maxNonce, nonce + batchSize.toLong())
+            while (nonce < end) {
+                val pos = writeAsciiNonce(nonce, nonceBuf)
+                digest.reset()
+                digest.update(challengeBytes)
+                digest.update(nonceBuf, pos, nonceBuf.size - pos)
+                digest.digest(hash, 0, hash.size)
+                if (hasLeadingZeroHex(hash, difficulty)) {
+                    return PowMatch(nonce, hash.copyOf())
+                }
+                nonce++
+            }
+        }
+
+        Log.w("SoloLatino", "$logTag sin solución hasta nonce=$maxNonce (diff=$difficulty)")
         return null
+    }
+
+    private fun solveAnubisNonce(randomData: String, difficulty: Int): String? {
+        val match = findPowMatch(
+            challenge = randomData,
+            difficulty = difficulty,
+            minDifficulty = 1,
+            maxDifficulty = 5,
+            maxNonce = MAX_ANUBIS_NONCE,
+            logTag = "ANUBIS",
+        ) ?: return null
+        return match.nonce.toString()
     }
 
     private fun sha256Hex(input: String): String =
@@ -370,26 +450,16 @@ object Embed69Extractor {
 
     private val VOE_DELIMITERS = listOf("@\$", "^^", "~@", "%?", "*~", "!!", "#&")
 
-    fun deriveAesKey(challenge: String, difficulty: Int, salt: String): ByteArray {
-        val prefix = "0".repeat(difficulty)
-        var nonce: Long = 0
-        val batchSize = 5000
-
-        fun sha256Hex(input: String): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            val hash = digest.digest(input.toByteArray(Charsets.UTF_8))
-            return hash.joinToString("") { "%02x".format(it) }
-        }
-
-        while (true) {
-            for (i in 0 until batchSize) {
-                val hashHex = sha256Hex(challenge + nonce)
-                if (hashHex.startsWith(prefix)) {
-                    return sha256Bytes(challenge + nonce + salt)
-                }
-                nonce++
-            }
-        }
+    fun deriveAesKey(challenge: String, difficulty: Int, salt: String): ByteArray? {
+        val match = findPowMatch(
+            challenge = challenge,
+            difficulty = difficulty,
+            minDifficulty = 0,
+            maxDifficulty = 5,
+            maxNonce = MAX_ANUBIS_NONCE,
+            logTag = "POW-LEGACY",
+        ) ?: return null
+        return sha256Bytes(challenge + match.nonce + salt)
     }
     fun decryptAES(encryptedBase64: String, aesKey: ByteArray): String? {
         return try {

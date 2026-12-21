@@ -41,77 +41,6 @@ class SoloLatinoProvider : MainAPI() {
         "Sec-Fetch-User" to "?1",
     )
 
-    private enum class SortOrder(val param: String) {
-        POPULARIDAD("popularidad"),
-        RECIENTES("recientes"), // Confirma en Brave si el sitio usa "recientes" o "reciente"
-        NOTA("nota"),
-        ANO_DESC("año-desc"),
-        ANO_ASC("año-asc"),
-        AZ("az");
-
-        companion object {
-            fun fromInput(raw: String): SortOrder? = when (raw.trim().lowercase()) {
-                "popular", "popularidad" -> POPULARIDAD
-                "reciente", "recientes" -> RECIENTES
-                "nota" -> NOTA
-                "año-desc", "ano-desc" -> ANO_DESC
-                "año-asc", "ano-asc" -> ANO_ASC
-                "az" -> AZ
-                else -> null
-            }
-        }
-    }
-
-    private companion object {
-        private fun enc(value: String): String =
-            java.net.URLEncoder.encode(value, "UTF-8")
-
-        /**
-         * Construye la ruta relativa después de "$mainUrl/":
-         * - Omite orden=popularidad cuando no hay otro filtro previo (evita 404).
-         * - Codifica "ñ" en claves y valores (año -> a%C3%B1o).
-         */
-        private fun buildCatalogPath(
-            path: String,
-            genero: String? = null,
-            year: Int? = null,
-            minNota: Int? = null,
-            orden: SortOrder? = null,
-            includeZeroDefaultsWithSort: Boolean = true,
-        ): String {
-            val cleanPath = path.trim('/')
-            val params = mutableListOf<String>()
-
-            val hasGenero = !genero.isNullOrBlank()
-            val hasYear = year != null && year > 0
-            val hasNota = minNota != null && minNota in 1..9
-            val hasAnyFilter = hasGenero || hasYear || hasNota
-
-            if (!genero.isNullOrBlank()) params += "genero=${enc(genero)}"
-
-            val includeZeros = orden != null && orden != SortOrder.POPULARIDAD && includeZeroDefaultsWithSort
-            if (hasYear) {
-                params += "${enc("año")}=$year"
-            } else if (includeZeros) {
-                params += "${enc("año")}=0"
-            }
-
-            if (hasNota) {
-                params += "nota=$minNota"
-            } else if (includeZeros) {
-                params += "nota=0"
-            }
-
-            if (orden != null) {
-                if (orden != SortOrder.POPULARIDAD || hasAnyFilter) {
-                    params += "orden=${enc(orden.param)}"
-                }
-            }
-
-            return if (params.isEmpty()) cleanPath else "$cleanPath?${params.joinToString("&")}"
-        }
-    }
-
     override val mainPage: List<MainPageData>
         get() = SoloLatinoSectionStore.getEnabledMainPage()
 
@@ -186,17 +115,27 @@ class SoloLatinoProvider : MainAPI() {
      *   /genero/accion nota=7
      *   /peliculas orden=popularidad   -> omite orden=popularidad para no lanzar 404
      */
+    /**
+     * Permite filtrar rápido desde el buscador usando "/" al inicio, sin afectar búsquedas normales.
+     * Ejemplos:
+     *   /peliculas año=2025 nota=8 sort=rating
+     *   /red/netflix sort=updated
+     *   /peliculas orden=nota       -> se traduce a sort=rating
+     *   /peliculas sort=az
+     */
     private fun parseSearchFilterPath(raw: String): String? {
         val trimmed = raw.trim()
         if (!trimmed.startsWith("/")) return null
         val tokens = trimmed.removePrefix("/").split(Regex("\\s+")).filter { it.isNotBlank() }
         if (tokens.isEmpty()) return null
 
-        val path = tokens.first()
+        val path = tokens.first().trim('/')
+        if (path.isBlank()) return null
+
         var genero: String? = null
         var year: Int? = null
         var minNota: Int? = null
-        var orden: SortOrder? = null
+        var sort: String? = null
 
         for (token in tokens.drop(1)) {
             val kv = token.split("=", limit = 2)
@@ -207,10 +146,31 @@ class SoloLatinoProvider : MainAPI() {
                 "genero", "g" -> genero = value
                 "año", "ano", "year" -> year = value.toIntOrNull()
                 "nota", "rating" -> minNota = value.toIntOrNull()
-                "orden", "sort" -> orden = SortOrder.fromInput(value)
+                "sort", "orden" -> sort = normalizeSearchSort(value)
             }
         }
-        return buildCatalogPath(path, genero = genero, year = year, minNota = minNota, orden = orden)
+
+        val hasAnyFilter = genero != null || year != null || minNota != null || sort != null
+        if (!hasAnyFilter) return path
+
+        return SoloLatinoSectionStore.applyFilters(
+            rawUrl = path,
+            filters = SoloLatinoFilters(
+                enabled = true,
+                genero = genero.orEmpty(),
+                year = year ?: 0,
+                nota = minNota ?: 0,
+                sort = sort ?: "popular",
+            ),
+        )
+    }
+
+    private fun normalizeSearchSort(raw: String): String? = when (raw.trim().lowercase()) {
+        "popular", "popularidad" -> "popular"
+        "updated", "reciente", "recientes", "actualizado" -> "updated"
+        "rating", "nota" -> "rating"
+        "az", "a-z" -> "az"
+        else -> null
     }
 
     override suspend fun search(query: String): List<SearchResponse> {

@@ -146,9 +146,6 @@ object SoloLatinoSectionStore {
         SectionItem("Series", "series", enabled = true),
         SectionItem("Animes", "animes", enabled = true),
         SectionItem("Doramas", "doramas", enabled = true),
-        SectionItem("Netflix", "red/netflix", enabled = false),
-        SectionItem("Amazon Prime Video", "red/amazon-prime-video", enabled = false),
-        SectionItem("HBO Max", "red/hbo-max", enabled = false),
     )
 
     fun init(context: Context) {
