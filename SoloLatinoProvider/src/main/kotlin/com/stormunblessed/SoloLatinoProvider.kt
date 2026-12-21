@@ -44,6 +44,42 @@ class SoloLatinoProvider : MainAPI() {
     override val mainPage: List<MainPageData>
         get() = SoloLatinoSectionStore.getEnabledMainPage()
 
+    private fun httpFailureMessage(
+        context: String,
+        url: String,
+        code: Int,
+        cfMitigated: String?,
+    ): String? {
+        if (code !in 200..299) {
+            return "$context: HTTP $code en $url"
+        }
+        if (cfMitigated?.equals("challenge", ignoreCase = true) == true) {
+            return "$context: bloqueo anti-bot (cf-mitigated=$cfMitigated) en $url"
+        }
+        return null
+    }
+
+    private fun detectChallengePage(
+        context: String,
+        url: String,
+        doc: org.jsoup.nodes.Document,
+    ): String? {
+        val hasChallengeNode = doc.selectFirst(
+            "script#anubis_challenge, #challenge-error-text, #challenge-running, #cf-error-details"
+        ) != null
+        val pageTitle = doc.title().trim()
+        val isBlockTitle = pageTitle.equals("Just a moment...", ignoreCase = true) ||
+            pageTitle.equals("Un momento...", ignoreCase = true) ||
+            pageTitle.contains("Attention Required! | Cloudflare", ignoreCase = true) ||
+            pageTitle.equals("Access denied", ignoreCase = true) ||
+            pageTitle.equals("Acceso denegado", ignoreCase = true)
+        return if (hasChallengeNode || isBlockTitle) {
+            "$context: página de bloqueo/desafío ('$pageTitle') en $url"
+        } else {
+            null
+        }
+    }
+
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val rawTarget = when {
             request.data.startsWith("http://", ignoreCase = true) ||
@@ -54,7 +90,15 @@ class SoloLatinoProvider : MainAPI() {
         val separator = if (baseTarget.contains("?")) "&" else "?"
         val url = "$baseTarget${separator}page=$page"
         val res = app.get(url, headers = browserHeaders)
+        httpFailureMessage("MAIN", url, res.code, res.headers["cf-mitigated"])?.let { err ->
+            Log.e("SoloLatino", "$err | body=${res.text.take(300)}")
+            throw ErrorLoadingException(err)
+        }
         val document = res.document
+        detectChallengePage("MAIN", url, document)?.let { err ->
+            Log.e("SoloLatino", "$err | code=${res.code}")
+            throw ErrorLoadingException(err)
+        }
         if (page == 1) {
             if (!SoloLatinoSectionStore.isInitialGenresSynced()) {
                 SoloLatinoSectionStore.trySaveGenresFromDocument(document)
@@ -183,7 +227,15 @@ class SoloLatinoProvider : MainAPI() {
             "$mainUrl/buscar?q=$encoded"
         }
         val res = app.get(url, headers = browserHeaders)
+        httpFailureMessage("SEARCH", url, res.code, res.headers["cf-mitigated"])?.let { err ->
+            Log.e("SoloLatino", "$err | body=${res.text.take(300)}")
+            throw ErrorLoadingException(err)
+        }
         val document = res.document
+        detectChallengePage("SEARCH", url, document)?.let { err ->
+            Log.e("SoloLatino", "$err | code=${res.code}")
+            throw ErrorLoadingException(err)
+        }
         val rawCards = document.select("div.card")
         Log.d("SoloLatino", "SEARCH code=${res.code} url=$url | title=${document.title()} | rawCards=${rawCards.size}")
 
@@ -206,8 +258,20 @@ class SoloLatinoProvider : MainAPI() {
     )
 
     override suspend fun load(url: String): LoadResponse? {
-        val doc = app.get(url, headers = browserHeaders).document
-        android.util.Log.d("SoloLatino", "URL=$url | title=${doc.title()} | cards=${doc.select("div.card").size}")
+        val res = app.get(url, headers = browserHeaders)
+        httpFailureMessage("LOAD", url, res.code, res.headers["cf-mitigated"])?.let { err ->
+            Log.e("SoloLatino", "$err | body=${res.text.take(300)}")
+            throw ErrorLoadingException(err)
+        }
+        val doc = res.document
+        detectChallengePage("LOAD", url, doc)?.let { err ->
+            Log.e("SoloLatino", "$err | code=${res.code}")
+            throw ErrorLoadingException(err)
+        }
+        android.util.Log.d(
+            "SoloLatino",
+            "URL=$url | code=${res.code} | title=${doc.title()} | cards=${doc.select("div.card").size}"
+        )
         val tvType = if (url.contains("/pelicula/")) TvType.Movie else TvType.TvSeries
 
         val posterEl = doc.selectFirst(".w-44")
@@ -348,7 +412,15 @@ class SoloLatinoProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val docRes = app.get(data, headers = browserHeaders)
+        httpFailureMessage("LINKS doc", data, docRes.code, docRes.headers["cf-mitigated"])?.let { err ->
+            Log.e("SoloLatino", "$err | body=${docRes.text.take(300)}")
+            throw ErrorLoadingException(err)
+        }
         val doc = docRes.document
+        detectChallengePage("LINKS doc", data, doc)?.let { err ->
+            Log.e("SoloLatino", "$err | code=${docRes.code}")
+            throw ErrorLoadingException(err)
+        }
         var clockOffsetMs = parseServerSkewMs(docRes.headers["Date"])
 
         val langGroups: List<Pair<String, Elements>> = doc.select("div[data-lang-group]")
@@ -400,8 +472,16 @@ class SoloLatinoProvider : MainAPI() {
                     cookies = docRes.cookies
                 )
                 res.headers["Date"]?.let { clockOffsetMs = parseServerSkewMs(it) }
-                Log.d("SoloLatino", "LINKS csrf code=${res.code} keys=${res.cookies.keys} skewMs=$clockOffsetMs")
-                res.cookies
+                if (res.code !in 200..299) {
+                    Log.w(
+                        "SoloLatino",
+                        "LINKS csrf HTTP_FAIL code=${res.code} body=${res.text.take(200)}"
+                    )
+                    emptyMap()
+                } else {
+                    Log.d("SoloLatino", "LINKS csrf code=${res.code} keys=${res.cookies.keys} skewMs=$clockOffsetMs")
+                    res.cookies
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -478,10 +558,14 @@ class SoloLatinoProvider : MainAPI() {
                             cookies = allCookies,
                             json = mapOf("t" to token)
                         )
-                        Log.d(
-                            "SoloLatino",
-                            "LINKS post code=${postRes.code} btn='$serverName' sl=$slRender body=${postRes.text.take(400)}"
-                        )
+                        if (postRes.code !in 200..299) {
+                            failedHttp.incrementAndGet()
+                            Log.w(
+                                "SoloLatino",
+                                "LINKS post HTTP_FAIL code=${postRes.code} btn='$serverName' body=${postRes.text.take(300)}"
+                            )
+                            return@amap
+                        }
                         val response = postRes.parsedSafe<PlayerResponse>() ?: return@amap
                         resolvedUrl = normalizeUrl(response.url) ?: return@amap
                         resolvedType = response.type
@@ -516,19 +600,27 @@ class SoloLatinoProvider : MainAPI() {
                     cookies = allCookies,
                     json = mapOf("t" to lazyEmbedToken)
                 )
-                Log.d("SoloLatino", "LINKS lazyEmbed code=${postRes.code} body=${postRes.text.take(400)}")
-                val response = postRes.parsedSafe<PlayerResponse>()
-                val resolvedUrl = response?.let { normalizeUrl(it.url) }
-                if (response != null && resolvedUrl != null) {
-                    dispatchResolvedLink(
-                        lang,
-                        name,
-                        resolvedUrl,
-                        response.type,
-                        data,
-                        subtitleCallback,
-                        trackedCallback
+
+                if (postRes.code !in 200..299) {
+                    failedHttp.incrementAndGet()
+                    Log.w(
+                        "SoloLatino",
+                        "LINKS lazyEmbed HTTP_FAIL code=${postRes.code} body=${postRes.text.take(300)}"
                     )
+                } else {
+                    val response = postRes.parsedSafe<PlayerResponse>()
+                    val resolvedUrl = response?.let { normalizeUrl(it.url) }
+                    if (response != null && resolvedUrl != null) {
+                        dispatchResolvedLink(
+                            lang,
+                            name,
+                            resolvedUrl,
+                            response.type,
+                            data,
+                            subtitleCallback,
+                            trackedCallback
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -537,7 +629,12 @@ class SoloLatinoProvider : MainAPI() {
             }
         }
 
-        Log.d("SoloLatino", "LINKS DONE emitted=${emitted.get()}")
+        Log.d("SoloLatino", "LINKS DONE emitted=${emitted.get()} failedHttp=${failedHttp.get()}")
+        if (emitted.get() == 0 && failedHttp.get() > 0) {
+            throw ErrorLoadingException(
+                "LINKS: ${failedHttp.get()} petición(es) de servidor devolvieron error HTTP"
+            )
+        }
         return emitted.get() > 0
     }
 
