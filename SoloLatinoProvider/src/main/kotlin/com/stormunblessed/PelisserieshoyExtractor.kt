@@ -226,6 +226,7 @@ object PelisserieshoyExtractor {
                         when {
                             data.type == "iframe" && iframeUrl != null -> {
                                 launch {
+                                    Log.d(TAG, "iframe START $serverName/$lang url=$iframeUrl")
                                     try {
                                         loadSourceNameExtractor(
                                             lang,
@@ -238,6 +239,8 @@ object PelisserieshoyExtractor {
                                         throw e
                                     } catch (e: Exception) {
                                         Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
+                                    } finally {
+                                        Log.d(TAG, "iframe END $serverName/$lang")
                                     }
                                 }
                             }
