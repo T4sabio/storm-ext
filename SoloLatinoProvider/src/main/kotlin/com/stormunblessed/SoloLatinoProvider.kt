@@ -517,6 +517,7 @@ class SoloLatinoProvider : MainAPI() {
         }.toMap()
 
         val emitted = java.util.concurrent.atomic.AtomicInteger(0)
+        val failedHttp = java.util.concurrent.atomic.AtomicInteger(0)
         val trackedCallback: (ExtractorLink) -> Unit = { link ->
             emitted.incrementAndGet()
             Log.d("SoloLatino", "LINKS FOUND src=${link.source} name=${link.name} url=${link.url}")
