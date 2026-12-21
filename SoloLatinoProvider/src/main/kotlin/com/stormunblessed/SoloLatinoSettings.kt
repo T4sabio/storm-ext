@@ -47,6 +47,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import java.lang.ref.WeakReference
+import android.view.WindowManager
+import kotlinx.coroutines.Job
+import java.util.concurrent.atomic.AtomicLong
 
 data class SectionItem(
     val name: String,
@@ -93,12 +96,24 @@ object SoloLatinoSectionStore {
     private const val MIN_REAL_PLATFORMS = 2
 
     const val MAX_MANUAL_METADATA_UPDATES_PER_DAY = 2
-
+    
     @Volatile
     private var prefs: SharedPreferences? = null
 
-    @Volatile
-    var isFetchingMetadata: Boolean = false
+    private val syncGeneration = AtomicLong(0L)
+    private val activeSyncToken = AtomicLong(0L)
+    
+    val isFetchingMetadata: Boolean
+        get() = activeSyncToken.get() != 0L
+
+    fun beginMetadataSync(): Long? {
+        val token = syncGeneration.incrementAndGet()
+        return if (activeSyncToken.compareAndSet(0L, token)) token else null
+    }
+
+    fun endMetadataSync(token: Long) {
+        activeSyncToken.compareAndSet(token, 0L)
+    }
 
     val sortOptions: List<Pair<String, String>> = listOf(
         "popular" to "popular (Más popular)",
@@ -156,10 +171,18 @@ object SoloLatinoSectionStore {
         SectionItem("Doramas", "doramas", enabled = true),
     )
 
+    @Synchronized
     fun init(context: Context) {
         if (prefs == null) {
-            prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val appContext = context.applicationContext ?: context
+            prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }
+    }
+
+    @Synchronized
+    fun release() {
+        prefs = null
+        activeSyncToken.set(0L)
     }
 
     fun validSort(raw: String): String =
@@ -574,10 +597,73 @@ object SoloLatinoSectionStore {
 }
 
 object SoloLatinoSettingsDialog {
+    private const val TAG = "SoloLatino"
+    private val controllersLock = Any()
+    private val activeControllers = mutableSetOf<DialogLifecycleController>()
+
+    private fun registerController(controller: DialogLifecycleController) {
+        synchronized(controllersLock) {
+            activeControllers.add(controller)
+        }
+    }
+
+    private fun unregisterController(controller: DialogLifecycleController) {
+        synchronized(controllersLock) {
+            activeControllers.remove(controller)
+        }
+    }
+
+    fun releaseAll() {
+        val snapshot = synchronized(controllersLock) {
+            activeControllers.toList().also { activeControllers.clear() }
+        }
+        snapshot.forEach { it.dismissAndRelease() }
+    }
+
+    private fun dismissDialogSafely(dialog: AlertDialog) {
+        runCatching {
+            if (dialog.isShowing) {
+                dialog.dismiss()
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "Error al cerrar AlertDialog de ajustes: ${e.javaClass.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun showToast(context: Context, message: String, duration: Int) {
+        val appContext = context.applicationContext ?: context
+        Toast.makeText(appContext, message, duration).show()
+    }
+
     fun show(
         context: Context,
+        parentJob: Job? = null,
         fetchMetadata: (suspend () -> MetadataSyncResult?)? = null,
     ) {
+        if (parentJob != null && !parentJob.isActive) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            val contextRef = WeakReference(context)
+            Handler(Looper.getMainLooper()).post {
+                val ctx = contextRef.get() ?: return@post
+                if (parentJob != null && !parentJob.isActive) return@post
+                showOnMain(ctx, parentJob, fetchMetadata)
+            }
+            return
+        }
+        showOnMain(context, parentJob, fetchMetadata)
+    }
+
+    private fun showOnMain(
+        context: Context,
+        parentJob: Job?,
+        fetchMetadata: (suspend () -> MetadataSyncResult?)?,
+    ) {
+        if (parentJob != null && !parentJob.isActive) return
+        if (resolveLiveActivity(context) == null) {
+            Log.w(TAG, "Se omitió diálogo principal de ajustes: contexto sin Activity viva")
+            return
+        }
+
         SoloLatinoSectionStore.init(context)
 
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
@@ -608,12 +694,17 @@ object SoloLatinoSettingsDialog {
             filtersSummaryTv.text = "Filtros: ${SoloLatinoSectionStore.filtersSummary(SoloLatinoSectionStore.getFilters())}"
         }
 
+        var mainController: DialogLifecycleController? = null
+
         val sectionsBtn = Button(context).apply {
             text = "Apartados (ordenar, ocultar y plataformas)"
             isAllCaps = false
             setTextColor(textPrimary)
             setOnClickListener {
-                showSectionsDialog(context, fetchMetadata) { refreshSummaries() }
+                if (mainController?.isAlive() != true) return@setOnClickListener
+                showSectionsDialog(context, parentJob, fetchMetadata) {
+                    if (mainController?.isAlive() == true) refreshSummaries()
+                }
             }
         }
 
@@ -622,7 +713,10 @@ object SoloLatinoSettingsDialog {
             isAllCaps = false
             setTextColor(textPrimary)
             setOnClickListener {
-                showFiltersDialog(context, fetchMetadata) { refreshSummaries() }
+                if (mainController?.isAlive() != true) return@setOnClickListener
+                showFiltersDialog(context, parentJob, fetchMetadata) {
+                    if (mainController?.isAlive() == true) refreshSummaries()
+                }
             }
         }
 
@@ -633,11 +727,13 @@ object SoloLatinoSettingsDialog {
 
         refreshSummaries()
 
-        AlertDialog.Builder(context)
+        val dialog = AlertDialog.Builder(context)
             .setTitle("Ajustes de SoloLatino")
             .setView(root)
             .setNegativeButton("Cerrar", null)
-            .show()
+            .create()
+
+        mainController = showManagedDialog(context, parentJob, dialog)
     }
 
     private fun findActivity(context: Context?): Activity? {
@@ -651,6 +747,65 @@ object SoloLatinoSettingsDialog {
         return current as? Activity
     }
 
+    private fun isActivityAlive(activity: Activity?): Boolean {
+        if (activity == null) return false
+        if (activity.isFinishing) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && activity.isDestroyed) {
+            return false
+        }
+        return true
+    }
+
+    private fun resolveLiveActivity(context: Context?): Activity? {
+        val activity = findActivity(context)
+        return if (isActivityAlive(activity)) activity else null
+    }
+
+    private fun showManagedDialog(
+        context: Context,
+        parentJob: Job?,
+        dialog: AlertDialog,
+    ): DialogLifecycleController? {
+        if (parentJob != null && !parentJob.isActive) return null
+        val activity = resolveLiveActivity(context) ?: run {
+            Log.w(TAG, "No se mostró AlertDialog: Activity no válida, finalizándose o destruida")
+            return null
+        }
+        val controller = DialogLifecycleController(
+            activity = activity,
+            dialog = dialog,
+            parentJob = parentJob,
+        )
+        registerController(controller)
+        if (!controller.isAliveBeforeShow()) {
+            controller.release()
+            return null
+        }
+        val shown = try {
+            dialog.show()
+            true
+        } catch (e: WindowManager.BadTokenException) {
+            Log.w(TAG, "No se pudo mostrar AlertDialog (BadTokenException): ${e.message}")
+            false
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "No se pudo mostrar AlertDialog (IllegalStateException): ${e.message}")
+            false
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "No se pudo mostrar AlertDialog (IllegalArgumentException): ${e.message}")
+            false
+        }
+        if (!shown) {
+            controller.release()
+            return null
+        }
+        if (!controller.isAlive()) {
+            dismissDialogSafely(dialog)
+            controller.release()
+            return null
+        }
+        return controller
+    }
+
     private class SyncUiCallbacks(
         @Volatile var setLoading: ((Boolean) -> Unit)?,
         @Volatile var onComplete: ((Boolean, Boolean, MetadataSyncResult?) -> Unit)?,
@@ -661,17 +816,18 @@ object SoloLatinoSettingsDialog {
         }
     }
 
-    private class DialogSyncController(
-        context: Context,
+    private class DialogLifecycleController(
+        activity: Activity,
         dialog: AlertDialog,
+        private val parentJob: Job?,
     ) {
         private val lock = Any()
-        private val job = SupervisorJob()
+        private val job = if (parentJob != null) SupervisorJob(parentJob) else SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.IO)
         private val mainHandler = Handler(Looper.getMainLooper())
         private val dialogRef = WeakReference(dialog)
-        private val activityRef = findActivity(context)?.let { WeakReference(it) }
-        private val applicationRef = activityRef?.get()?.application?.let { WeakReference(it) }
+        private val activityRef = WeakReference(activity)
+        private val applicationRef = activity.application?.let { WeakReference(it) }
         private var activeCallbacks: SyncUiCallbacks? = null
         private var pendingUiRunnable: Runnable? = null
 
@@ -682,20 +838,26 @@ object SoloLatinoSettingsDialog {
             override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) = Unit
             override fun onActivityStarted(a: Activity) = Unit
             override fun onActivityResumed(a: Activity) = Unit
-            override fun onActivityPaused(a: Activity) = Unit
-            override fun onActivityStopped(a: Activity) = Unit
+            override fun onActivityPaused(a: Activity) {
+                if (a === activityRef.get() && a.isFinishing) {
+                    dismissAndRelease()
+                }
+            }
+            override fun onActivityStopped(a: Activity) {
+                if (a === activityRef.get() && a.isFinishing) {
+                    dismissAndRelease()
+                }
+            }
             override fun onActivitySaveInstanceState(a: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(a: Activity) {
-                if (a === activityRef?.get()) {
+                if (a === activityRef.get()) {
                     dismissAndRelease()
                 }
             }
         }
 
         init {
-            if (activityRef?.get() != null) {
-                applicationRef?.get()?.registerActivityLifecycleCallbacks(lifecycleCallbacks)
-            }
+            applicationRef?.get()?.registerActivityLifecycleCallbacks(lifecycleCallbacks)
             dialog.setOnDismissListener {
                 release()
             }
@@ -756,53 +918,77 @@ object SoloLatinoSettingsDialog {
             }
         }
 
+        fun isAliveBeforeShow(): Boolean = synchronized(lock) {
+            !released && isParentAndActivityAliveUnsafe()
+        }
+
         fun isAlive(): Boolean = synchronized(lock) {
             !released && isAliveUnsafe()
+        }
+
+        private fun isParentAndActivityAliveUnsafe(): Boolean {
+            if (parentJob != null && !parentJob.isActive) return false
+            val act = activityRef.get() ?: return false
+            return isActivityAlive(act)
         }
 
         private fun isAliveUnsafe(): Boolean {
             val dlg = dialogRef.get() ?: return false
             if (!dlg.isShowing) return false
-            val act = activityRef?.get() ?: return true
-            if (act.isFinishing) return false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1 && act.isDestroyed) {
-                return false
-            }
-            return true
+            return isParentAndActivityAliveUnsafe()
         }
 
-        private fun dismissAndRelease() {
-            val dlg = dialogRef.get()
-            if (dlg != null && dlg.isShowing) {
-                runCatching { dlg.dismiss() }
+        fun dismissAndRelease() {
+            val hasDialog = synchronized(lock) { dialogRef.get() != null }
+            if (!hasDialog) {
+                release(clearDialogRef = true)
+                return
             }
-            release()
+            release(clearDialogRef = false)
+            val ref = dialogRef
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                ref.get()?.let { dismissDialogSafely(it) }
+                ref.clear()
+            } else {
+                mainHandler.post {
+                    ref.get()?.let { dismissDialogSafely(it) }
+                    ref.clear()
+                }
+            }
         }
 
-        fun release() {
+        fun release(clearDialogRef: Boolean = true) {
             val cbToClear: SyncUiCallbacks?
             val runnableToRemove: Runnable?
+            val app: Application?
             synchronized(lock) {
-                if (released) return
+                if (released) {
+                    if (clearDialogRef) dialogRef.clear()
+                    return
+                }
                 released = true
                 cbToClear = activeCallbacks
                 activeCallbacks = null
                 runnableToRemove = pendingUiRunnable
                 pendingUiRunnable = null
+                app = applicationRef?.get()
             }
+            unregisterController(this)
             cbToClear?.clear()
             runnableToRemove?.let { mainHandler.removeCallbacks(it) }
             job.cancel()
-            applicationRef?.get()?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
-            dialogRef.clear()
-            activityRef?.clear()
+            app?.unregisterActivityLifecycleCallbacks(lifecycleCallbacks)
+            if (clearDialogRef) {
+                dialogRef.clear()
+            }
+            activityRef.clear()
             applicationRef?.clear()
         }
     }
 
     private fun runManualMetadataSync(
         context: Context,
-        controller: DialogSyncController,
+        controller: DialogLifecycleController,
         fetchMetadata: (suspend () -> MetadataSyncResult?)?,
         setLoading: (Boolean) -> Unit,
         onComplete: (savedGenres: Boolean, savedPlatforms: Boolean, result: MetadataSyncResult?) -> Unit,
@@ -810,26 +996,33 @@ object SoloLatinoSettingsDialog {
         val loader = fetchMetadata ?: return
         if (!controller.isAlive()) return
         if (SoloLatinoSectionStore.isFetchingMetadata) {
-            Toast.makeText(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT).show()
+            showToast(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT)
             return
         }
         if (SoloLatinoSectionStore.getRemainingManualMetadataUpdates() <= 0) {
             setLoading(false)
-            Toast.makeText(
+            showToast(
                 context,
                 "Límite diario alcanzado (${SoloLatinoSectionStore.MAX_MANUAL_METADATA_UPDATES_PER_DAY}/${SoloLatinoSectionStore.MAX_MANUAL_METADATA_UPDATES_PER_DAY}). Intenta mañana.",
                 Toast.LENGTH_SHORT
-            ).show()
+            )
+            return
+        }
+        val syncToken = SoloLatinoSectionStore.beginMetadataSync()
+        if (syncToken == null) {
+            showToast(context, "Ya hay una actualización en curso.", Toast.LENGTH_SHORT)
             return
         }
 
         val callbacks = SyncUiCallbacks(setLoading = setLoading, onComplete = onComplete)
-        if (!controller.attachCallbacks(callbacks)) return
+        if (!controller.attachCallbacks(callbacks)) {
+            SoloLatinoSectionStore.endMetadataSync(syncToken)
+            return
+        }
 
-        SoloLatinoSectionStore.isFetchingMetadata = true
         setLoading(true)
 
-        controller.scope.launch {
+        val launched = controller.scope.launch {
             var fetched: MetadataSyncResult? = null
             var savedGenres = false
             var savedPlatforms = false
@@ -840,7 +1033,7 @@ object SoloLatinoSettingsDialog {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.e("SoloLatino", "METADATA refresh err", e)
+                    Log.e(TAG, "METADATA refresh err", e)
                     null
                 }
                 ensureActive()
@@ -861,7 +1054,7 @@ object SoloLatinoSettingsDialog {
                 }
                 shouldPostUi = true
             } finally {
-                SoloLatinoSectionStore.isFetchingMetadata = false
+                SoloLatinoSectionStore.endMetadataSync(syncToken)
                 if (!shouldPostUi) {
                     controller.finishCallbacks(callbacks)
                 }
@@ -872,6 +1065,12 @@ object SoloLatinoSettingsDialog {
                 cb.onComplete?.invoke(savedGenres, savedPlatforms, fetched)
             }
             if (!posted) {
+                controller.finishCallbacks(callbacks)
+            }
+        }
+        launched.invokeOnCompletion { cause ->
+            SoloLatinoSectionStore.endMetadataSync(syncToken)
+            if (cause != null) {
                 controller.finishCallbacks(callbacks)
             }
         }
@@ -901,9 +1100,16 @@ object SoloLatinoSettingsDialog {
 
     private fun showFiltersDialog(
         context: Context,
+        parentJob: Job?,
         fetchMetadata: (suspend () -> MetadataSyncResult?)?,
         onSaved: () -> Unit,
     ) {
+        if (parentJob != null && !parentJob.isActive) return
+        if (resolveLiveActivity(context) == null) {
+            Log.w(TAG, "Se omitió diálogo de filtros: contexto sin Activity viva")
+            return
+        }
+
         val current = SoloLatinoSectionStore.getFilters()
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
         val textSecondary = resolveColor(context, android.R.attr.textColorSecondary, Color.LTGRAY)
@@ -1085,10 +1291,11 @@ object SoloLatinoSettingsDialog {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
-        var syncController: DialogSyncController? = null
+        var syncController: DialogLifecycleController? = null
 
         refreshBtn.setOnClickListener {
             val controller = syncController ?: return@setOnClickListener
+            if (!controller.isAlive()) return@setOnClickListener
             runManualMetadataSync(
                 context = context,
                 fetchMetadata = fetchMetadata,
@@ -1120,23 +1327,23 @@ object SoloLatinoSettingsDialog {
                         } else {
                             ""
                         }
-                        Toast.makeText(
+                        showToast(
                             context,
                             "Actualizado: $realCount géneros$platExtra.$resetExtra",
                             Toast.LENGTH_LONG
-                        ).show()
+                        )
                     } else if (savedPlatforms) {
-                        Toast.makeText(
+                        showToast(
                             context,
                             "No se detectaron géneros nuevos, pero se actualizaron las plataformas.",
                             Toast.LENGTH_LONG
-                        ).show()
+                        )
                     } else {
-                        Toast.makeText(
+                        showToast(
                             context,
                             "No se pudo actualizar desde la web (se mantienen las listas actuales y no se consumió tu cuota).",
                             Toast.LENGTH_LONG
-                        ).show()
+                        )
                     }
                 }
             )
@@ -1175,10 +1382,11 @@ object SoloLatinoSettingsDialog {
             .setPositiveButton("Guardar", null)
             .create()
 
-        createdDialog.show()
-        syncController = DialogSyncController(context, createdDialog)
+        val controller = showManagedDialog(context, parentJob, createdDialog) ?: return
+        syncController = controller
 
-        createdDialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+        createdDialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            if (!controller.isAlive()) return@setOnClickListener
             suppressAutoEnable = true
             try {
                 lastGenero = ""
@@ -1194,30 +1402,38 @@ object SoloLatinoSettingsDialog {
                 suppressAutoEnable = false
             }
             updatePreview()
-            Toast.makeText(
+            showToast(
                 context,
                 "Filtros restablecidos. Pulsa Guardar para aplicar.",
                 Toast.LENGTH_SHORT
-            ).show()
+            )
         }
 
-        createdDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        createdDialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            if (!controller.isAlive()) return@setOnClickListener
             SoloLatinoSectionStore.saveFilters(buildDraft())
             onSaved()
-            Toast.makeText(
+            showToast(
                 context,
                 "Filtros guardados. Desliza para recargar Inicio (o cambia de proveedor y vuelve).",
                 Toast.LENGTH_LONG
-            ).show()
-            createdDialog.dismiss()
+            )
+            dismissDialogSafely(createdDialog)
         }
     }
 
     private fun showSectionsDialog(
         context: Context,
+        parentJob: Job?,
         fetchMetadata: (suspend () -> MetadataSyncResult?)?,
         onSaved: () -> Unit,
     ) {
+        if (parentJob != null && !parentJob.isActive) return
+        if (resolveLiveActivity(context) == null) {
+            Log.w(TAG, "Se omitió diálogo de apartados: contexto sin Activity viva")
+            return
+        }
+
         val draft = SoloLatinoSectionStore.getSections().toMutableList()
 
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
@@ -1243,6 +1459,7 @@ object SoloLatinoSettingsDialog {
             orientation = LinearLayout.VERTICAL
         }
 
+        var sectionsController: DialogLifecycleController? = null
         lateinit var renderRows: () -> Unit
 
         val topBar = LinearLayout(context).apply {
@@ -1257,7 +1474,9 @@ object SoloLatinoSettingsDialog {
                 marginEnd = dp(context, 4)
             }
             setOnClickListener {
-                showItemEditor(context, existing = null, textSecondary = textSecondary) { newItem ->
+                if (sectionsController?.isAlive() != true) return@setOnClickListener
+                showItemEditor(context, parentJob, existing = null, textSecondary = textSecondary) { newItem ->
+                    if (sectionsController?.isAlive() != true) return@showItemEditor
                     draft.add(newItem)
                     renderRows()
                 }
@@ -1271,23 +1490,26 @@ object SoloLatinoSettingsDialog {
                 marginStart = dp(context, 4)
             }
             setOnClickListener {
+                if (sectionsController?.isAlive() != true) return@setOnClickListener
                 val existingUrls = draft
                     .map { SoloLatinoSectionStore.normalizeUrl(it.url).lowercase() }
                     .toSet()
                 showPlatformsPickerDialog(
                     context = context,
+                    parentJob = parentJob,
                     existingUrls = existingUrls,
                     fetchMetadata = fetchMetadata,
                 ) { selected ->
+                    if (sectionsController?.isAlive() != true) return@showPlatformsPickerDialog
                     selected.forEach { p ->
                         draft.add(SectionItem(p.name, p.url, enabled = true))
                     }
                     renderRows()
-                    Toast.makeText(
+                    showToast(
                         context,
                         "${selected.size} plataforma(s) agregada(s). Pulsa Guardar para aplicar.",
                         Toast.LENGTH_LONG
-                    ).show()
+                    )
                 }
             }
         }
@@ -1302,21 +1524,24 @@ object SoloLatinoSettingsDialog {
                 bottomMargin = dp(context, 10)
             }
             setOnClickListener {
-                AlertDialog.Builder(context)
+                if (sectionsController?.isAlive() != true) return@setOnClickListener
+                val confirmDialog = AlertDialog.Builder(context)
                     .setTitle("Restablecer apartados")
                     .setMessage("Se cargará la lista predeterminada. Pulsa Guardar al volver para aplicar el cambio.")
                     .setNegativeButton("Cancelar", null)
                     .setPositiveButton("Restablecer") { _, _ ->
+                        if (sectionsController?.isAlive() != true) return@setPositiveButton
                         draft.clear()
                         draft.addAll(SoloLatinoSectionStore.defaultSections)
                         renderRows()
-                        Toast.makeText(
+                        showToast(
                             context,
                             "Predeterminados cargados. Pulsa Guardar para aplicar.",
                             Toast.LENGTH_SHORT
-                        ).show()
+                        )
                     }
-                    .show()
+                    .create()
+                showManagedDialog(context, parentJob, confirmDialog)
             }
         }
 
@@ -1350,7 +1575,7 @@ object SoloLatinoSettingsDialog {
                 val check = CheckBox(context).apply {
                     isChecked = item.enabled
                     setOnCheckedChangeListener { _, isChecked ->
-                        if (index in draft.indices) {
+                        if (sectionsController?.isAlive() == true && index in draft.indices) {
                             draft[index] = draft[index].copy(enabled = isChecked)
                         }
                     }
@@ -1363,15 +1588,19 @@ object SoloLatinoSettingsDialog {
                         marginEnd = dp(context, 4)
                     }
                     setOnClickListener {
+                        if (sectionsController?.isAlive() != true || index !in draft.indices) return@setOnClickListener
                         showItemEditor(
                             context,
+                            parentJob,
                             existing = draft[index],
                             textSecondary = textSecondary,
                             onDelete = {
+                                if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
                                 draft.removeAt(index)
                                 renderRows()
                             }
                         ) { updated ->
+                            if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
                             draft[index] = updated
                             renderRows()
                         }
@@ -1399,6 +1628,7 @@ object SoloLatinoSettingsDialog {
                 infoBox.addView(urlTv)
 
                 val upBtn = compactButton(context, "▲", textPrimary, enabled = index > 0) {
+                    if (sectionsController?.isAlive() != true || index !in 1..draft.lastIndex) return@compactButton
                     val temp = draft[index - 1]
                     draft[index - 1] = draft[index]
                     draft[index] = temp
@@ -1406,6 +1636,7 @@ object SoloLatinoSettingsDialog {
                 }
 
                 val downBtn = compactButton(context, "▼", textPrimary, enabled = index < draft.lastIndex) {
+                    if (sectionsController?.isAlive() != true || index !in 0 until draft.lastIndex) return@compactButton
                     val temp = draft[index + 1]
                     draft[index + 1] = draft[index]
                     draft[index] = temp
@@ -1413,15 +1644,19 @@ object SoloLatinoSettingsDialog {
                 }
 
                 val editBtn = compactButton(context, "✎", textPrimary, enabled = true) {
+                    if (sectionsController?.isAlive() != true || index !in draft.indices) return@compactButton
                     showItemEditor(
                         context,
+                        parentJob,
                         existing = draft[index],
                         textSecondary = textSecondary,
                         onDelete = {
+                            if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
                             draft.removeAt(index)
                             renderRows()
                         }
                     ) { updated ->
+                        if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
                         draft[index] = updated
                         renderRows()
                     }
@@ -1445,33 +1680,43 @@ object SoloLatinoSettingsDialog {
             .setPositiveButton("Guardar", null)
             .create()
 
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        val controller = showManagedDialog(context, parentJob, dialog) ?: return
+        sectionsController = controller
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            if (!controller.isAlive()) return@setOnClickListener
             if (draft.none { it.enabled }) {
-                Toast.makeText(
+                showToast(
                     context,
                     "Deja al menos un apartado visible.",
                     Toast.LENGTH_SHORT
-                ).show()
+                )
                 return@setOnClickListener
             }
             SoloLatinoSectionStore.saveSections(draft)
             onSaved()
-            Toast.makeText(
+            showToast(
                 context,
                 "Guardado. Cambia de proveedor y vuelve a SoloLatino (o reinicia la app) para ver el nuevo orden.",
                 Toast.LENGTH_LONG
-            ).show()
-            dialog.dismiss()
+            )
+            dismissDialogSafely(dialog)
         }
     }
 
     private fun showPlatformsPickerDialog(
         context: Context,
+        parentJob: Job?,
         existingUrls: Set<String>,
         fetchMetadata: (suspend () -> MetadataSyncResult?)?,
         onAddPlatforms: (List<PlatformOption>) -> Unit,
     ) {
+        if (parentJob != null && !parentJob.isActive) return
+        if (resolveLiveActivity(context) == null) {
+            Log.w(TAG, "Se omitió selector de plataformas: contexto sin Activity viva")
+            return
+        }
+
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
         val textSecondary = resolveColor(context, android.R.attr.textColorSecondary, Color.LTGRAY)
 
@@ -1595,10 +1840,11 @@ object SoloLatinoSettingsDialog {
             }
         }
 
-        var syncController: DialogSyncController? = null
+        var syncController: DialogLifecycleController? = null
 
         refreshBtn.setOnClickListener {
             val controller = syncController ?: return@setOnClickListener
+            if (!controller.isAlive()) return@setOnClickListener
             runManualMetadataSync(
                 context = context,
                 fetchMetadata = fetchMetadata,
@@ -1617,23 +1863,23 @@ object SoloLatinoSettingsDialog {
                         } else {
                             ""
                         }
-                        Toast.makeText(
+                        showToast(
                             context,
                             "Actualizado: ${platforms.size} plataformas$genreExtra.",
                             Toast.LENGTH_LONG
-                        ).show()
+                        )
                     } else if (savedGenres) {
-                        Toast.makeText(
+                        showToast(
                             context,
                             "No se detectaron plataformas nuevas, pero se actualizaron los géneros.",
                             Toast.LENGTH_LONG
-                        ).show()
+                        )
                     } else {
-                        Toast.makeText(
+                        showToast(
                             context,
                             "No se pudo actualizar desde la web (se mantienen las listas actuales y no se consumió tu cuota).",
                             Toast.LENGTH_LONG
-                        ).show()
+                        )
                     }
                 }
             )
@@ -1655,34 +1901,42 @@ object SoloLatinoSettingsDialog {
             .setPositiveButton("Agregar", null)
             .create()
 
-        createdDialog.show()
-        syncController = DialogSyncController(context, createdDialog)
+        val controller = showManagedDialog(context, parentJob, createdDialog) ?: return
+        syncController = controller
 
-        createdDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        createdDialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            if (!controller.isAlive()) return@setOnClickListener
             val toAdd = platforms.filter {
                 val key = it.url.lowercase()
                 key in selectedUrls && key !in existingUrls
             }
             if (toAdd.isEmpty()) {
-                Toast.makeText(
+                showToast(
                     context,
                     "Selecciona al menos una plataforma nueva.",
                     Toast.LENGTH_SHORT
-                ).show()
+                )
                 return@setOnClickListener
             }
             onAddPlatforms(toAdd)
-            createdDialog.dismiss()
+            dismissDialogSafely(createdDialog)
         }
     }
 
     private fun showItemEditor(
         context: Context,
+        parentJob: Job?,
         existing: SectionItem?,
         textSecondary: Int,
         onDelete: (() -> Unit)? = null,
         onSave: (SectionItem) -> Unit,
     ) {
+        if (parentJob != null && !parentJob.isActive) return
+        if (resolveLiveActivity(context) == null) {
+            Log.w(TAG, "Se omitió editor de apartado: contexto sin Activity viva")
+            return
+        }
+
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dp(context, 16)
@@ -1721,25 +1975,34 @@ object SoloLatinoSettingsDialog {
             .setNegativeButton("Cancelar", null)
             .setPositiveButton(if (existing == null) "Agregar" else "Aplicar", null)
 
+        var editorController: DialogLifecycleController? = null
+
         if (existing != null && onDelete != null) {
-            builder.setNeutralButton("Eliminar") { _, _ -> onDelete() }
+            builder.setNeutralButton("Eliminar") { _, _ ->
+                if (editorController?.isAlive() == true) {
+                    onDelete()
+                }
+            }
         }
 
         val editorDialog = builder.create()
-        editorDialog.show()
-        editorDialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        val controller = showManagedDialog(context, parentJob, editorDialog) ?: return
+        editorController = controller
+
+        editorDialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            if (!controller.isAlive()) return@setOnClickListener
             val cleanName = nameInput.text.toString().trim()
             val cleanUrl = SoloLatinoSectionStore.normalizeUrl(urlInput.text.toString())
             if (cleanName.isBlank()) {
-                Toast.makeText(context, "Escribe un nombre.", Toast.LENGTH_SHORT).show()
+                showToast(context, "Escribe un nombre.", Toast.LENGTH_SHORT)
                 return@setOnClickListener
             }
             if (cleanUrl.isBlank()) {
-                Toast.makeText(context, "Escribe una URL o ruta válida.", Toast.LENGTH_SHORT).show()
+                showToast(context, "Escribe una URL o ruta válida.", Toast.LENGTH_SHORT)
                 return@setOnClickListener
             }
             onSave(SectionItem(cleanName, cleanUrl, enabled = existing?.enabled ?: true))
-            editorDialog.dismiss()
+            dismissDialogSafely(editorDialog)
         }
     }
 
