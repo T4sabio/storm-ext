@@ -20,6 +20,10 @@ import javax.crypto.Mac
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.coroutines.CancellationException
+import com.lagradost.cloudstream3.utils.Qualities
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 
 object Embed69Extractor {
     private const val TAG = "SoloLatino"
@@ -815,26 +819,77 @@ suspend fun loadSourceNameExtractor(
     subtitleCallback: (SubtitleFile) -> Unit,
     callback: (ExtractorLink) -> Unit,
 ) {
-    // Collect the links the extractor resolves, then relabel and forward them from
-    // this suspend context. Relabeling here (instead of inside loadExtractor's
-    // non-suspend callback) keeps the recommended `newExtractorLink` API while still
-    // firing the callback before loadLinks() returns — no fire-and-forget coroutine.
-    val resolved = mutableListOf<ExtractorLink>()
-    loadExtractor(fixHostsLinks(url), referer, subtitleCallback) { link ->
-        resolved.add(link)
-    }
-    resolved.forEach { link ->
-        val name = standardSourceName(lang, link.source)
-        callback.invoke(
-            newExtractorLink(link.source, name, link.url) {
-                this.quality = link.quality
-                this.type = link.type
-                this.referer = link.referer
-                this.headers = link.headers
-                this.extractorData = link.extractorData
+    coroutineScope {
+        val channel = Channel<ExtractorLink>(Channel.UNLIMITED)
+        val usedNames = mutableSetOf<String>()
+        val consumer = launch {
+            for (link in channel) {
+                val isBaseClass = link.javaClass == ExtractorLink::class.java
+                if (!isBaseClass) {
+                    usedNames.add(link.name)
+                    Log.d(
+                        "SoloLatino",
+                        "RELABEL passThrough=true cls=${link.javaClass.simpleName} src=${link.source} " +
+                            "origName='${link.name}' quality=${link.quality} type=${link.type}"
+                    )
+                    callback.invoke(link)
+                } else {
+                    val baseName = standardSourceName(lang, link.source)
+                    val finalName = nextUniqueSourceName(baseName, link.quality, usedNames)
+                    Log.d(
+                        "SoloLatino",
+                        "RELABEL src=${link.source} origName='${link.name}' quality=${link.quality} " +
+                            "type=${link.type} cls=${link.javaClass.simpleName} -> '$finalName'"
+                    )
+                    callback.invoke(
+                        newExtractorLink(link.source, finalName, link.url) {
+                            this.quality = link.quality
+                            this.type = link.type
+                            this.referer = link.referer
+                            this.headers = link.headers
+                            this.extractorData = link.extractorData
+                        }
+                    )
+                }
             }
-        )
+        }
+        try {
+            loadExtractor(fixHostsLinks(url), referer, subtitleCallback) { link ->
+                val result = channel.trySend(link)
+                if (result.isFailure) {
+                    Log.w(
+                        "SoloLatino",
+                        "RELABEL dropped src=${link.source} name='${link.name}': canal cerrado o fallo al encolar"
+                    )
+                }
+            }
+        } finally {
+            channel.close()
+        }
+        consumer.join()
     }
+}
+
+private fun nextUniqueSourceName(
+    baseName: String,
+    quality: Int,
+    usedNames: MutableSet<String>,
+): String {
+    val qualityTag = quality.takeIf { it >= 144 && it != Qualities.Unknown.value }?.let { "${it}p" }
+    val chosen = when {
+        baseName !in usedNames -> baseName
+        qualityTag != null && "$baseName ($qualityTag)" !in usedNames -> "$baseName ($qualityTag)"
+        else -> {
+            val prefix = if (qualityTag != null) "$baseName ($qualityTag)" else baseName
+            var index = 2
+            while ("$prefix #$index" in usedNames) {
+                index++
+            }
+            "$prefix #$index"
+        }
+    }
+    usedNames.add(chosen)
+    return chosen
 }
 
 fun fixHostsLinks(url: String): String {
