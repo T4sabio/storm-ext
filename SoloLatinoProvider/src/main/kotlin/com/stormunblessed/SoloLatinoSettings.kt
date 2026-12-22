@@ -3,6 +3,8 @@ package com.stormunblessed
 import android.app.AlertDialog
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.drawable.StateListDrawable
+import android.view.accessibility.AccessibilityNodeInfo
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -598,6 +600,7 @@ object SoloLatinoSectionStore {
 
 object SoloLatinoSettingsDialog {
     private const val TAG = "SoloLatino"
+    private enum class RowAction { CHECK, INFO, UP, DOWN, EDIT }
     private val controllersLock = Any()
     private val activeControllers = mutableSetOf<DialogLifecycleController>()
 
@@ -1291,8 +1294,6 @@ object SoloLatinoSettingsDialog {
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
-        var syncController: DialogLifecycleController? = null
-
         refreshBtn.setOnClickListener {
             val controller = syncController ?: return@setOnClickListener
             if (!controller.isAlive()) return@setOnClickListener
@@ -1438,6 +1439,8 @@ object SoloLatinoSettingsDialog {
 
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
         val textSecondary = resolveColor(context, android.R.attr.textColorSecondary, Color.LTGRAY)
+        val focusColor = resolveFocusColor(context, textPrimary)
+        val useHorizontalRow = context.resources.configuration.screenWidthDp >= 480
 
         val scrollView = ScrollView(context)
         val root = LinearLayout(context).apply {
@@ -1460,6 +1463,7 @@ object SoloLatinoSettingsDialog {
         }
 
         var sectionsController: DialogLifecycleController? = null
+        var pendingFocus: Pair<Int, RowAction>? = null
         lateinit var renderRows: () -> Unit
 
         val topBar = LinearLayout(context).apply {
@@ -1478,6 +1482,7 @@ object SoloLatinoSettingsDialog {
                 showItemEditor(context, parentJob, existing = null, textSecondary = textSecondary) { newItem ->
                     if (sectionsController?.isAlive() != true) return@showItemEditor
                     draft.add(newItem)
+                    pendingFocus = draft.lastIndex to RowAction.INFO
                     renderRows()
                 }
             }
@@ -1501,8 +1506,12 @@ object SoloLatinoSettingsDialog {
                     fetchMetadata = fetchMetadata,
                 ) { selected ->
                     if (sectionsController?.isAlive() != true) return@showPlatformsPickerDialog
+                    val firstNewIndex = draft.size
                     selected.forEach { p ->
                         draft.add(SectionItem(p.name, p.url, enabled = true))
+                    }
+                    if (selected.isNotEmpty()) {
+                        pendingFocus = firstNewIndex to RowAction.INFO
                     }
                     renderRows()
                     showToast(
@@ -1533,6 +1542,7 @@ object SoloLatinoSettingsDialog {
                         if (sectionsController?.isAlive() != true) return@setPositiveButton
                         draft.clear()
                         draft.addAll(SoloLatinoSectionStore.defaultSections)
+                        pendingFocus = if (draft.isNotEmpty()) 0 to RowAction.INFO else null
                         renderRows()
                         showToast(
                             context,
@@ -1552,11 +1562,46 @@ object SoloLatinoSettingsDialog {
         root.addView(listContainer)
 
         renderRows = {
+            val focusRequest = pendingFocus
+            pendingFocus = null
+            var viewToFocus: View? = null
+
+            fun openEditor(rowIndex: Int, originAction: RowAction) {
+                if (sectionsController?.isAlive() != true || rowIndex !in draft.indices) return
+                showItemEditor(
+                    context,
+                    parentJob,
+                    existing = draft[rowIndex],
+                    textSecondary = textSecondary,
+                    onDelete = {
+                        if (sectionsController?.isAlive() != true || rowIndex !in draft.indices) return@showItemEditor
+                        draft.removeAt(rowIndex)
+                        if (draft.isNotEmpty()) {
+                            pendingFocus = rowIndex.coerceAtMost(draft.lastIndex) to RowAction.INFO
+                        } else {
+                            addBtn.post {
+                                if (sectionsController?.isAlive() == true && addBtn.isFocusable) {
+                                    addBtn.requestFocus()
+                                }
+                            }
+                        }
+                        renderRows()
+                    }
+                ) { updated ->
+                    if (sectionsController?.isAlive() != true || rowIndex !in draft.indices) return@showItemEditor
+                    draft[rowIndex] = updated
+                    pendingFocus = rowIndex to originAction
+                    renderRows()
+                }
+            }
+
             listContainer.removeAllViews()
+            val minTouch = dp(context, 48)
+
             draft.forEachIndexed { index, item ->
                 val row = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
+                    orientation = if (useHorizontalRow) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                    if (useHorizontalRow) gravity = Gravity.CENTER_VERTICAL
                     background = GradientDrawable().apply {
                         cornerRadius = dp(context, 8).toFloat()
                         setColor(Color.argb(26, 128, 128, 128))
@@ -1574,6 +1619,21 @@ object SoloLatinoSettingsDialog {
 
                 val check = CheckBox(context).apply {
                     isChecked = item.enabled
+                    contentDescription = "Mostrar apartado ${item.name}"
+                    minWidth = minTouch
+                    minHeight = minTouch
+                    minimumWidth = minTouch
+                    minimumHeight = minTouch
+                    gravity = Gravity.CENTER
+                    isFocusable = true
+                    isFocusableInTouchMode = false
+                    isClickable = true
+                    background = makeFocusableItemBackground(
+                        context = context,
+                        focusColor = focusColor,
+                        cornerDp = 8,
+                        fillAlpha = 0,
+                    )
                     setOnCheckedChangeListener { _, isChecked ->
                         if (sectionsController?.isAlive() == true && index in draft.indices) {
                             draft[index] = draft[index].copy(enabled = isChecked)
@@ -1583,27 +1643,30 @@ object SoloLatinoSettingsDialog {
 
                 val infoBox = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = minTouch
+                    val padH = dp(context, 8)
+                    val padV = dp(context, 6)
+                    setPadding(padH, padV, padH, padV)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginStart = dp(context, 4)
-                        marginEnd = dp(context, 4)
+                        if (useHorizontalRow) marginEnd = dp(context, 4)
                     }
+                    isFocusable = true
+                    isFocusableInTouchMode = false
+                    isClickable = true
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    contentDescription = "Editar apartado ${item.name}, ruta ${item.url}"
+                    background = makeFocusableItemBackground(
+                        context = context,
+                        focusColor = focusColor,
+                        cornerDp = 6,
+                        fillAlpha = 0,
+                    )
+                    accessibilityDelegate = buttonAccessibilityDelegate(clickLabel = "Editar o eliminar")
                     setOnClickListener {
-                        if (sectionsController?.isAlive() != true || index !in draft.indices) return@setOnClickListener
-                        showItemEditor(
-                            context,
-                            parentJob,
-                            existing = draft[index],
-                            textSecondary = textSecondary,
-                            onDelete = {
-                                if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
-                                draft.removeAt(index)
-                                renderRows()
-                            }
-                        ) { updated ->
-                            if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
-                            draft[index] = updated
-                            renderRows()
-                        }
+                        openEditor(index, RowAction.INFO)
                     }
                 }
 
@@ -1614,6 +1677,7 @@ object SoloLatinoSettingsDialog {
                     setTextColor(textPrimary)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
 
                 val urlTv = TextView(context).apply {
@@ -1622,52 +1686,110 @@ object SoloLatinoSettingsDialog {
                     setTextColor(textSecondary)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
 
                 infoBox.addView(titleTv)
                 infoBox.addView(urlTv)
 
-                val upBtn = compactButton(context, "▲", textPrimary, enabled = index > 0) {
+                val upBtn = compactButton(
+                    context = context,
+                    label = "▲",
+                    contentDescription = "Subir apartado ${item.name}",
+                    textColor = textPrimary,
+                    focusColor = focusColor,
+                    enabled = index > 0,
+                    marginStartDp = if (useHorizontalRow) 4 else 0,
+                ) {
                     if (sectionsController?.isAlive() != true || index !in 1..draft.lastIndex) return@compactButton
                     val temp = draft[index - 1]
                     draft[index - 1] = draft[index]
                     draft[index] = temp
+                    pendingFocus = (index - 1) to RowAction.UP
                     renderRows()
                 }
 
-                val downBtn = compactButton(context, "▼", textPrimary, enabled = index < draft.lastIndex) {
+                val downBtn = compactButton(
+                    context = context,
+                    label = "▼",
+                    contentDescription = "Bajar apartado ${item.name}",
+                    textColor = textPrimary,
+                    focusColor = focusColor,
+                    enabled = index < draft.lastIndex,
+                ) {
                     if (sectionsController?.isAlive() != true || index !in 0 until draft.lastIndex) return@compactButton
                     val temp = draft[index + 1]
                     draft[index + 1] = draft[index]
                     draft[index] = temp
+                    pendingFocus = (index + 1) to RowAction.DOWN
                     renderRows()
                 }
 
-                val editBtn = compactButton(context, "✎", textPrimary, enabled = true) {
-                    if (sectionsController?.isAlive() != true || index !in draft.indices) return@compactButton
-                    showItemEditor(
-                        context,
-                        parentJob,
-                        existing = draft[index],
-                        textSecondary = textSecondary,
-                        onDelete = {
-                            if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
-                            draft.removeAt(index)
-                            renderRows()
-                        }
-                    ) { updated ->
-                        if (sectionsController?.isAlive() != true || index !in draft.indices) return@showItemEditor
-                        draft[index] = updated
-                        renderRows()
+                val editBtn = compactButton(
+                    context = context,
+                    label = "✎",
+                    contentDescription = "Editar apartado ${item.name}",
+                    textColor = textPrimary,
+                    focusColor = focusColor,
+                    enabled = true,
+                ) {
+                    openEditor(index, RowAction.EDIT)
+                }
+
+                if (useHorizontalRow) {
+                    row.addView(check)
+                    row.addView(infoBox)
+                    row.addView(upBtn)
+                    row.addView(downBtn)
+                    row.addView(editBtn)
+                } else {
+                    val topLine = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    topLine.addView(check)
+                    topLine.addView(infoBox)
+
+                    val actionsLine = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(context, 4), 0, 0)
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                    actionsLine.addView(upBtn)
+                    actionsLine.addView(downBtn)
+                    actionsLine.addView(editBtn)
+
+                    row.addView(topLine)
+                    row.addView(actionsLine)
+                }
+
+                if (focusRequest != null && focusRequest.first == index) {
+                    viewToFocus = when (focusRequest.second) {
+                        RowAction.CHECK -> check
+                        RowAction.INFO -> infoBox
+                        RowAction.UP -> if (upBtn.isEnabled) upBtn else if (downBtn.isEnabled) downBtn else editBtn
+                        RowAction.DOWN -> if (downBtn.isEnabled) downBtn else if (upBtn.isEnabled) upBtn else editBtn
+                        RowAction.EDIT -> editBtn
                     }
                 }
 
-                row.addView(check)
-                row.addView(infoBox)
-                row.addView(upBtn)
-                row.addView(downBtn)
-                row.addView(editBtn)
                 listContainer.addView(row)
+            }
+
+            viewToFocus?.let { target ->
+                listContainer.post {
+                    if (sectionsController?.isAlive() == true && target.isFocusable && target.isShown) {
+                        target.requestFocus()
+                    }
+                }
             }
         }
 
@@ -1719,6 +1841,8 @@ object SoloLatinoSettingsDialog {
 
         val textPrimary = resolveColor(context, android.R.attr.textColorPrimary, Color.WHITE)
         val textSecondary = resolveColor(context, android.R.attr.textColorSecondary, Color.LTGRAY)
+        val focusColor = resolveFocusColor(context, textPrimary)
+        var syncController: DialogLifecycleController? = null
 
         var platforms = SoloLatinoSectionStore.getPlatforms()
         val selectedUrls = mutableSetOf<String>()
@@ -1769,21 +1893,34 @@ object SoloLatinoSettingsDialog {
         }
 
         lateinit var renderPlatformRows: () -> Unit
+        
+        var syncController: DialogLifecycleController? = null
 
         renderPlatformRows = {
             listContainer.removeAllViews()
+            val minTouch = dp(context, 48)
             platforms.forEach { item ->
                 val key = item.url.lowercase()
                 val alreadyAdded = key in existingUrls
 
+                val check = CheckBox(context).apply {
+                    isChecked = alreadyAdded || key in selectedUrls
+                    isEnabled = !alreadyAdded
+                    isFocusable = false
+                    isClickable = false
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    if (!alreadyAdded) {
+                        setOnCheckedChangeListener { _, isChecked ->
+                            if (isChecked) selectedUrls.add(key) else selectedUrls.remove(key)
+                        }
+                    }
+                }
+
                 val row = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(context, 8).toFloat()
-                        setColor(Color.argb(26, 128, 128, 128))
-                    }
-                    val padH = dp(context, 6)
+                    minimumHeight = minTouch
+                    val padH = dp(context, 8)
                     val padV = dp(context, 6)
                     setPadding(padH, padV, padH, padV)
                     layoutParams = LinearLayout.LayoutParams(
@@ -1793,14 +1930,37 @@ object SoloLatinoSettingsDialog {
                         bottomMargin = dp(context, 6)
                     }
                     alpha = if (alreadyAdded) 0.55f else 1f
-                }
-
-                val check = CheckBox(context).apply {
-                    isChecked = alreadyAdded || key in selectedUrls
-                    isEnabled = !alreadyAdded
+                    isFocusable = !alreadyAdded
+                    isFocusableInTouchMode = false
+                    isClickable = !alreadyAdded
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                    contentDescription = if (alreadyAdded) {
+                        "${item.name}, ruta ${item.url}. Ya agregada"
+                    } else {
+                        "Plataforma ${item.name}, ruta ${item.url}"
+                    }
+                    background = if (alreadyAdded) {
+                        GradientDrawable().apply {
+                            cornerRadius = dp(context, 8).toFloat()
+                            setColor(Color.argb(26, 128, 128, 128))
+                        }
+                    } else {
+                        makeFocusableItemBackground(
+                            context = context,
+                            focusColor = focusColor,
+                            cornerDp = 8,
+                            fillAlpha = 26,
+                        )
+                    }
                     if (!alreadyAdded) {
-                        setOnCheckedChangeListener { _, isChecked ->
-                            if (isChecked) selectedUrls.add(key) else selectedUrls.remove(key)
+                        accessibilityDelegate = checkableRowAccessibilityDelegate(
+                            isCheckedProvider = { check.isChecked },
+                            clickLabel = "Seleccionar o deseleccionar",
+                        )
+                        setOnClickListener {
+                            if (syncController?.isAlive() != true) return@setOnClickListener
+                            check.isChecked = !check.isChecked
                         }
                     }
                 }
@@ -1808,10 +1968,8 @@ object SoloLatinoSettingsDialog {
                 val infoBox = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginStart = dp(context, 4)
-                    }
-                    if (!alreadyAdded) {
-                        setOnClickListener { check.isChecked = !check.isChecked }
+                        marginStart = dp(context, 6)
+                        marginEnd = dp(context, 4)
                     }
                 }
 
@@ -1822,6 +1980,7 @@ object SoloLatinoSettingsDialog {
                     setTextColor(textPrimary)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
 
                 val subTv = TextView(context).apply {
@@ -1830,6 +1989,7 @@ object SoloLatinoSettingsDialog {
                     setTextColor(textSecondary)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
 
                 infoBox.addView(titleTv)
@@ -1839,9 +1999,7 @@ object SoloLatinoSettingsDialog {
                 listContainer.addView(row)
             }
         }
-
-        var syncController: DialogLifecycleController? = null
-
+        
         refreshBtn.setOnClickListener {
             val controller = syncController ?: return@setOnClickListener
             if (!controller.isAlive()) return@setOnClickListener
@@ -2023,21 +2181,162 @@ object SoloLatinoSettingsDialog {
     private fun compactButton(
         context: Context,
         label: String,
-        color: Int,
+        contentDescription: String,
+        textColor: Int,
+        focusColor: Int,
         enabled: Boolean,
+        marginStartDp: Int = 4,
         onClick: () -> Unit,
-    ): TextView = TextView(context).apply {
+    ): Button = Button(context).apply {
         text = label
+        this.contentDescription = contentDescription
+        isAllCaps = false
         gravity = Gravity.CENTER
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        setTextColor(color)
-        alpha = if (enabled) 1f else 0.25f
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        setTextColor(textColor)
+        includeFontPadding = false
+        setPadding(0, 0, 0, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            stateListAnimator = null
+        }
+        background = makeFocusableItemBackground(
+            context = context,
+            focusColor = focusColor,
+            cornerDp = 8,
+            fillAlpha = 20,
+        )
+        alpha = if (enabled) 1f else 0.28f
         isEnabled = enabled
-        val size = dp(context, 34)
+        isFocusable = enabled
+        isFocusableInTouchMode = false
+        isClickable = enabled
+        val size = dp(context, 48)
+        minWidth = size
+        minHeight = size
+        minimumWidth = size
+        minimumHeight = size
         layoutParams = LinearLayout.LayoutParams(size, size).apply {
-            marginStart = dp(context, 2)
+            marginStart = dp(context, marginStartDp)
         }
         if (enabled) setOnClickListener { onClick() }
+    }
+
+    private fun buttonAccessibilityDelegate(clickLabel: String? = null): View.AccessibilityDelegate =
+        object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(
+                host: View,
+                info: AccessibilityNodeInfo,
+            ) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Button::class.java.name
+                info.isClickable = host.isClickable
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && clickLabel != null && host.isClickable) {
+                    info.addAction(
+                        AccessibilityNodeInfo.AccessibilityAction(
+                            AccessibilityNodeInfo.ACTION_CLICK,
+                            clickLabel
+                        )
+                    )
+                }
+            }
+        }
+
+    private fun checkableRowAccessibilityDelegate(
+        isCheckedProvider: () -> Boolean,
+        clickLabel: String,
+    ): View.AccessibilityDelegate =
+        object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(
+                host: View,
+                info: AccessibilityNodeInfo,
+            ) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = CheckBox::class.java.name
+                info.isCheckable = true
+                info.isChecked = isCheckedProvider()
+                info.isClickable = host.isClickable
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && host.isClickable) {
+                    info.addAction(
+                        AccessibilityNodeInfo.AccessibilityAction(
+                            AccessibilityNodeInfo.ACTION_CLICK,
+                            clickLabel
+                        )
+                    )
+                }
+            }
+        }
+
+    private fun resolveFocusColor(context: Context, textPrimary: Int): Int {
+        val isDarkTheme = colorLuminance(textPrimary) > 0.5
+        val fallback = if (isDarkTheme) {
+            Color.parseColor("#64B5F6")
+        } else {
+            Color.parseColor("#1565C0")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            val accent = resolveColor(context, android.R.attr.colorAccent, Color.TRANSPARENT)
+            if (Color.alpha(accent) > 0) {
+                val lum = colorLuminance(accent)
+                if ((isDarkTheme && lum >= 0.2) || (!isDarkTheme && lum <= 0.75)) {
+                    return withAlpha(accent, 255)
+                }
+            }
+        }
+        return fallback
+    }
+
+    private fun colorLuminance(color: Int): Double {
+        val r = Color.red(color) / 255.0
+        val g = Color.green(color) / 255.0
+        val b = Color.blue(color) / 255.0
+        return 0.299 * r + 0.587 * g + 0.114 * b
+    }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+
+    private fun makeFocusableItemBackground(
+        context: Context,
+        focusColor: Int,
+        cornerDp: Int = 8,
+        fillAlpha: Int = 20,
+    ): StateListDrawable {
+        val radius = dp(context, cornerDp).toFloat()
+        val strokePx = dp(context, 2)
+
+        fun shape(fillColor: Int, borderColor: Int? = null, borderWidth: Int = 0): GradientDrawable =
+            GradientDrawable().apply {
+                cornerRadius = radius
+                setColor(fillColor)
+                if (borderColor != null && borderWidth > 0) {
+                    setStroke(borderWidth, borderColor)
+                }
+            }
+
+        return StateListDrawable().apply {
+            addState(
+                intArrayOf(-android.R.attr.state_enabled),
+                shape(Color.TRANSPARENT)
+            )
+            addState(
+                intArrayOf(android.R.attr.state_pressed),
+                shape(withAlpha(focusColor, 115), focusColor, strokePx)
+            )
+            addState(
+                intArrayOf(android.R.attr.state_focused),
+                shape(withAlpha(focusColor, 72), focusColor, strokePx)
+            )
+            addState(
+                intArrayOf(android.R.attr.state_selected),
+                shape(withAlpha(focusColor, 72), focusColor, strokePx)
+            )
+            addState(
+                intArrayOf(),
+                shape(
+                    if (fillAlpha > 0) Color.argb(fillAlpha, 128, 128, 128) else Color.TRANSPARENT
+                )
+            )
+        }
     }
 
     private fun dp(context: Context, value: Int): Int =
