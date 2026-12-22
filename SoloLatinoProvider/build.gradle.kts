@@ -15,7 +15,7 @@ cloudstream {
      * 1: Ok
      * 2: Slow
      * 3: Beta only
-     * */t
+     * */
     status = 1 // will be 3 if unspecified
     tvTypes = listOf(
         "Movie",
