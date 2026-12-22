@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 22
+version = 23
 
 
 cloudstream {
@@ -15,7 +15,7 @@ cloudstream {
      * 1: Ok
      * 2: Slow
      * 3: Beta only
-     * */
+     * */t
     status = 1 // will be 3 if unspecified
     tvTypes = listOf(
         "Movie",

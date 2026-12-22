@@ -8,6 +8,13 @@ import org.jsoup.select.Elements
 import java.net.URLDecoder
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 
 class SoloLatinoProvider : MainAPI() {
     override var mainUrl = "https://sololatino.net"
@@ -390,8 +397,12 @@ class SoloLatinoProvider : MainAPI() {
             resolvedUrl.startsWith("https://xupalace.org/video") -> {
                 val html = app.get(resolvedUrl, headers = embedHeaders).document.html()
                 val regex = """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
-                regex.findAll(html).map { it.groupValues[2] }.toList().amap {
-                    loadSourceNameExtractor(groupLang, it, refererUrl, subtitleCallback, callback)
+                val links = regex.findAll(html).map { it.groupValues[2] }.toList()
+                SoloLatinoConcurrency.forEachLimited(
+                    items = links,
+                    maxConcurrency = SoloLatinoConcurrency.MAX_CONCURRENT_XUPALACE_LINKS,
+                ) { targetUrl ->
+                    loadSourceNameExtractor(groupLang, targetUrl, refererUrl, subtitleCallback, callback)
                 }
             }
             else -> {
@@ -411,6 +422,38 @@ class SoloLatinoProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val emitted = java.util.concurrent.atomic.AtomicInteger(0)
+        val failedHttp = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val completed = withTimeoutOrNull(SoloLatinoConcurrency.GLOBAL_LINKS_TIMEOUT_MS) {
+            loadLinksInternal(data, subtitleCallback, callback, emitted, failedHttp)
+            true
+        }
+
+        if (completed == null) {
+            Log.w(
+                "SoloLatino",
+                "LINKS TIMEOUT tras ${SoloLatinoConcurrency.GLOBAL_LINKS_TIMEOUT_MS}ms " +
+                    "emitted=${emitted.get()} failedHttp=${failedHttp.get()} url=$data"
+            )
+        }
+
+        Log.d("SoloLatino", "LINKS DONE emitted=${emitted.get()} failedHttp=${failedHttp.get()}")
+        if (emitted.get() == 0 && failedHttp.get() > 0) {
+            throw ErrorLoadingException(
+                "LINKS: ${failedHttp.get()} petición(es) de servidor devolvieron error HTTP"
+            )
+        }
+        return emitted.get() > 0
+    }
+
+    private suspend fun loadLinksInternal(
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        emitted: java.util.concurrent.atomic.AtomicInteger,
+        failedHttp: java.util.concurrent.atomic.AtomicInteger,
+    ) {
         val docRes = app.get(data, headers = browserHeaders)
         httpFailureMessage("LINKS doc", data, docRes.code, docRes.headers["cf-mitigated"])?.let { err ->
             Log.e("SoloLatino", "$err | body=${docRes.text.take(300)}")
@@ -446,7 +489,7 @@ class SoloLatinoProvider : MainAPI() {
                 "SoloLatino",
                 "LINKS NO BUTTONS | iframes=${doc.select("iframe").map { it.attr("src") }}"
             )
-            return false
+            return
         }
 
         val csrfMeta = doc.selectFirst("meta[name=csrf-token]")?.attr("content")?.takeIf { it.isNotBlank() }
@@ -516,8 +559,6 @@ class SoloLatinoProvider : MainAPI() {
             }
         }.toMap()
 
-        val emitted = java.util.concurrent.atomic.AtomicInteger(0)
-        val failedHttp = java.util.concurrent.atomic.AtomicInteger(0)
         val trackedCallback: (ExtractorLink) -> Unit = { link ->
             emitted.incrementAndGet()
             Log.d("SoloLatino", "LINKS FOUND src=${link.source} name=${link.name} url=${link.url}")
@@ -532,113 +573,132 @@ class SoloLatinoProvider : MainAPI() {
             else -> null
         }
 
-        langGroups.forEach { (groupLang, buttons) ->
-            buttons.amap { btn ->
-                try {
+        val allButtons: List<Pair<String, Element>> = langGroups.flatMap { (groupLang, buttons) ->
+            buttons.map { groupLang to it }
+        }
+
+        SoloLatinoConcurrency.forEachLimited(
+            items = allButtons,
+            maxConcurrency = SoloLatinoConcurrency.MAX_CONCURRENT_BUTTONS,
+        ) { (groupLang, btn) ->
+            SoloLatinoConcurrency.withButtonPermit {
+                val finished = withTimeoutOrNull(SoloLatinoConcurrency.BUTTON_TIMEOUT_MS) {
                     val serverName = btn.text().trim()
-                    val directUrl = btn.attr("data-resolved-url").takeIf { it.isNotBlank() }
-                    val directType = btn.attr("data-resolved-type").takeIf { it.isNotBlank() }
+                    try {
+                        val directUrl = btn.attr("data-resolved-url").takeIf { it.isNotBlank() }
+                        val directType = btn.attr("data-resolved-type").takeIf { it.isNotBlank() }
 
-                    val resolvedUrl: String
-                    val resolvedType: String
+                        val resolvedUrl: String
+                        val resolvedType: String
 
-                    if (directUrl != null) {
-                        resolvedUrl = normalizeUrl(directUrl) ?: return@amap
-                        resolvedType = directType ?: "iframe"
-                    } else {
-                        val token = btn.attr("data-player-token")
-                        if (token.isBlank()) {
-                            Log.d("SoloLatino", "LINKS skip btn='$serverName': sin url ni token")
-                            return@amap
-                        }
-                        val slRender = computeSlRender(token, currentOffsetMs)
-                        val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
-                        val postRes = app.post(
-                            "$mainUrl/api/player-url",
-                            headers = reqHeaders,
-                            cookies = allCookies,
-                            json = mapOf("t" to token)
-                        )
-                        if (postRes.code !in 200..299) {
-                            failedHttp.incrementAndGet()
-                            Log.w(
-                                "SoloLatino",
-                                "LINKS post HTTP_FAIL code=${postRes.code} btn='$serverName' body=${postRes.text.take(300)}"
+                        if (directUrl != null) {
+                            resolvedUrl = normalizeUrl(directUrl) ?: return@withTimeoutOrNull true
+                            resolvedType = directType ?: "iframe"
+                        } else {
+                            val token = btn.attr("data-player-token")
+                            if (token.isBlank()) {
+                                Log.d("SoloLatino", "LINKS skip btn='$serverName': sin url ni token")
+                                return@withTimeoutOrNull true
+                            }
+                            val slRender = computeSlRender(token, currentOffsetMs)
+                            val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
+                            val postRes = app.post(
+                                "$mainUrl/api/player-url",
+                                headers = reqHeaders,
+                                cookies = allCookies,
+                                json = mapOf("t" to token)
                             )
-                            return@amap
+                            if (postRes.code !in 200..299) {
+                                failedHttp.incrementAndGet()
+                                Log.w(
+                                    "SoloLatino",
+                                    "LINKS post HTTP_FAIL code=${postRes.code} btn='$serverName' body=${postRes.text.take(300)}"
+                                )
+                                return@withTimeoutOrNull true
+                            }
+                            val response = postRes.parsedSafe<PlayerResponse>() ?: return@withTimeoutOrNull true
+                            resolvedUrl = normalizeUrl(response.url) ?: return@withTimeoutOrNull true
+                            resolvedType = response.type
                         }
-                        val response = postRes.parsedSafe<PlayerResponse>() ?: return@amap
-                        resolvedUrl = normalizeUrl(response.url) ?: return@amap
-                        resolvedType = response.type
-                    }
 
-                    Log.d("SoloLatino", "LINKS resolved lang=$groupLang btn='$serverName' type=$resolvedType url=$resolvedUrl")
-                    dispatchResolvedLink(
-                        groupLang,
-                        serverName,
-                        resolvedUrl,
-                        resolvedType,
-                        data,
-                        subtitleCallback,
-                        trackedCallback
+                        Log.d("SoloLatino", "LINKS resolved lang=$groupLang btn='$serverName' type=$resolvedType url=$resolvedUrl")
+                        dispatchResolvedLink(
+                            groupLang,
+                            serverName,
+                            resolvedUrl,
+                            resolvedType,
+                            data,
+                            subtitleCallback,
+                            trackedCallback
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("SoloLatino", "LINKS err btn='$serverName': ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    true
+                }
+                if (finished == null) {
+                    Log.w(
+                        "SoloLatino",
+                        "LINKS btn TIMEOUT tras ${SoloLatinoConcurrency.BUTTON_TIMEOUT_MS}ms " +
+                            "lang=$groupLang btn='${btn.text().trim()}'"
                     )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e("SoloLatino", "LINKS err btn='${btn.text()}': ${e.javaClass.simpleName}: ${e.message}")
-                    Unit
                 }
             }
         }
 
         if (totalButtons == 0 && lazyEmbedToken != null) {
-            try {
-                val slRender = computeSlRender(lazyEmbedToken, currentOffsetMs)
-                val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
-                val postRes = app.post(
-                    "$mainUrl/api/player-embed",
-                    headers = reqHeaders,
-                    cookies = allCookies,
-                    json = mapOf("t" to lazyEmbedToken)
-                )
+            SoloLatinoConcurrency.withButtonPermit {
+                val finished = withTimeoutOrNull(SoloLatinoConcurrency.BUTTON_TIMEOUT_MS) {
+                    try {
+                        val slRender = computeSlRender(lazyEmbedToken, currentOffsetMs)
+                        val reqHeaders = basePostHeaders + ("X-SL-Render" to slRender)
+                        val postRes = app.post(
+                            "$mainUrl/api/player-embed",
+                            headers = reqHeaders,
+                            cookies = allCookies,
+                            json = mapOf("t" to lazyEmbedToken)
+                        )
 
-                if (postRes.code !in 200..299) {
-                    failedHttp.incrementAndGet()
+                        if (postRes.code !in 200..299) {
+                            failedHttp.incrementAndGet()
+                            Log.w(
+                                "SoloLatino",
+                                "LINKS lazyEmbed HTTP_FAIL code=${postRes.code} body=${postRes.text.take(300)}"
+                            )
+                        } else {
+                            val response = postRes.parsedSafe<PlayerResponse>()
+                            val resolvedUrl = response?.let { normalizeUrl(it.url) }
+                            if (response != null && resolvedUrl != null) {
+                                dispatchResolvedLink(
+                                    lang,
+                                    name,
+                                    resolvedUrl,
+                                    response.type,
+                                    data,
+                                    subtitleCallback,
+                                    trackedCallback
+                                )
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("SoloLatino", "LINKS lazyEmbed err: ${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    true
+                }
+                if (finished == null) {
                     Log.w(
                         "SoloLatino",
-                        "LINKS lazyEmbed HTTP_FAIL code=${postRes.code} body=${postRes.text.take(300)}"
+                        "LINKS lazyEmbed TIMEOUT tras ${SoloLatinoConcurrency.BUTTON_TIMEOUT_MS}ms"
                     )
-                } else {
-                    val response = postRes.parsedSafe<PlayerResponse>()
-                    val resolvedUrl = response?.let { normalizeUrl(it.url) }
-                    if (response != null && resolvedUrl != null) {
-                        dispatchResolvedLink(
-                            lang,
-                            name,
-                            resolvedUrl,
-                            response.type,
-                            data,
-                            subtitleCallback,
-                            trackedCallback
-                        )
-                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e("SoloLatino", "LINKS lazyEmbed err: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
-
-        Log.d("SoloLatino", "LINKS DONE emitted=${emitted.get()} failedHttp=${failedHttp.get()}")
-        if (emitted.get() == 0 && failedHttp.get() > 0) {
-            throw ErrorLoadingException(
-                "LINKS: ${failedHttp.get()} petición(es) de servidor devolvieron error HTTP"
-            )
-        }
-        return emitted.get() > 0
     }
-
+    
     suspend fun fetchMetadataFromServer(): MetadataSyncResult? {
         return try {
             val url = "$mainUrl/peliculas"
@@ -663,3 +723,58 @@ data class PlayerResponse(
     val url: String = "",
     val type: String = "",
 )
+
+internal object SoloLatinoConcurrency {
+    const val GLOBAL_LINKS_TIMEOUT_MS = 45_000L
+    const val BUTTON_TIMEOUT_MS = 30_000L
+    const val EMBED69_TIMEOUT_MS = 28_000L
+    const val PELISSERIESHOY_TIMEOUT_MS = 28_000L
+    const val EXTRACTOR_TIMEOUT_MS = 15_000L
+    const val ALTCHA_TIMEOUT_MS = 10_000L
+    const val POW_TIMEOUT_MS = 10_000L
+
+    const val MAX_CONCURRENT_BUTTONS = 3
+    const val MAX_CONCURRENT_EMBED69_SERVERS = 3
+    const val MAX_CONCURRENT_PELISSERIESHOY_IFRAMES = 3
+    const val MAX_CONCURRENT_XUPALACE_LINKS = 3
+    const val MAX_CONCURRENT_EXTRACTORS = 4
+    const val MAX_CONCURRENT_CPU = 2
+
+    private val buttonSemaphore = Semaphore(MAX_CONCURRENT_BUTTONS)
+    private val extractorSemaphore = Semaphore(MAX_CONCURRENT_EXTRACTORS)
+    private val cpuSemaphore = Semaphore(MAX_CONCURRENT_CPU)
+
+    suspend fun <T> withButtonPermit(block: suspend () -> T): T =
+        buttonSemaphore.withPermit { block() }
+
+    suspend fun <T> withExtractorPermit(block: suspend () -> T): T =
+        extractorSemaphore.withPermit { block() }
+
+    suspend fun <T> withCpuPermit(block: suspend () -> T): T =
+        cpuSemaphore.withPermit { block() }
+
+    suspend fun <T> forEachLimited(
+        items: Collection<T>,
+        maxConcurrency: Int,
+        block: suspend (T) -> Unit,
+    ) {
+        if (items.isEmpty()) return
+        val workers = minOf(items.size, maxConcurrency.coerceAtLeast(1))
+        if (workers == 1) {
+            items.forEach { block(it) }
+            return
+        }
+        val queue = Channel<T>(Channel.UNLIMITED)
+        items.forEach { queue.trySend(it) }
+        queue.close()
+        coroutineScope {
+            repeat(workers) {
+                launch {
+                    for (item in queue) {
+                        block(item)
+                    }
+                }
+            }
+        }
+    }
+}

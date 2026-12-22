@@ -10,6 +10,8 @@ import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 
 /**
@@ -37,6 +39,13 @@ object PelisserieshoyExtractor {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
     private const val SEC_CH_UA =
         "\"Brave\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""
+        
+    
+    private data class PendingIframe(
+        val lang: String,
+        val serverName: String,
+        val iframeUrl: String,
+    )
 
     /** FNV-1a 32-bit, unsigned, hex without zero-padding — matches the player's _qh(). */
     private fun fnv1a(s: String): String {
@@ -67,7 +76,16 @@ object PelisserieshoyExtractor {
         callback: (ExtractorLink) -> Unit
     ) {
         try {
-            loadInternal(url, subtitleCallback, callback)
+            val completed = withTimeoutOrNull(SoloLatinoConcurrency.PELISSERIESHOY_TIMEOUT_MS) {
+                loadInternal(url, subtitleCallback, callback)
+                true
+            }
+            if (completed == null) {
+                Log.w(
+                    TAG,
+                    "PelisserieshoyExtractor timeout tras ${SoloLatinoConcurrency.PELISSERIESHOY_TIMEOUT_MS}ms url=$url"
+                )
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -180,100 +198,124 @@ object PelisserieshoyExtractor {
                 )
         Log.d(TAG, "servidores: $langServers")
 
+        val totalServers = langServers.sumOf { it.second.size }
+        if (totalServers == 0) return
+
         // 5 y 6) Secuencial contra /s.php (a=click -> a=2) para evitar colisiones de estado,
-        //        emitiendo cada enlace apenas se resuelve y lanzando los iframe en paralelo.
+        //        emitiendo directos al instante y procesando iframes con un pool acotado.
         coroutineScope {
-            for ((lang, servers) in langServers) {
-                for ((serverName, serverId) in servers) {
-                    val data = try {
-                        val srvClickRes = app.post(
-                            "$MAIN_URL/s.php",
-                            headers = postHeaders,
-                            cookies = activeCookies,
-                            data = form("click", v = serverId, includeTs = true)
-                        )
-                        Log.d(
-                            TAG,
-                            "click($serverName/$lang) -> code=${srvClickRes.code} body=${srvClickRes.text.take(200)}"
-                        )
-                        activeCookies = activeCookies + srvClickRes.cookies
-
-                        val r = app.post(
-                            "$MAIN_URL/s.php",
-                            headers = postHeaders,
-                            cookies = activeCookies,
-                            data = form("2", v = serverId)
-                        )
-                        Log.d(
-                            TAG,
-                            "resolve($serverName/$lang) -> code=${r.code} body=${r.text.take(300)}"
-                        )
-                        if (r.code != 200) continue
-                        r.parsedSafe<PlayerResolveResponse>() ?: continue
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Falló la resolución de $serverName/$lang", e)
-                        continue
-                    }
-
-                    try {
-                        val source = normalizeSourceServer(serverName)
-                        val name = standardSourceName(lang, serverName)
-                        val iframeUrl = data.url?.takeIf { it.isNotBlank() }
-                        val directPath = data.u?.takeIf { it.isNotBlank() }
-
-                        when {
-                            data.type == "iframe" && iframeUrl != null -> {
-                                launch {
-                                    Log.d(TAG, "iframe START $serverName/$lang url=$iframeUrl")
-                                    try {
-                                        loadSourceNameExtractor(
-                                            lang,
-                                            iframeUrl,
-                                            url,
-                                            subtitleCallback,
-                                            callback
-                                        )
-                                    } catch (e: CancellationException) {
-                                        throw e
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
-                                    } finally {
-                                        Log.d(TAG, "iframe END $serverName/$lang")
-                                    }
-                                }
-                            }
-                            data.type == "mp4" && directPath != null -> {
-                                val streamUrl = directPath.absolute()
-                                val streamHeaders = streamHeadersFor(url, isMp4 = true)
-                                callback.invoke(
-                                    newExtractorLink(source, name, streamUrl) {
-                                        this.type = ExtractorLinkType.VIDEO
-                                        this.referer = url
-                                        this.headers = streamHeaders
-                                    }
-                                )
-                            }
-                            directPath != null -> {
-                                val streamUrl = proxyUrl(directPath.absolute(), data.sig)
-                                val streamHeaders = streamHeadersFor(url, isMp4 = false)
-                                callback.invoke(
-                                    newExtractorLink(source, name, streamUrl) {
-                                        this.type = ExtractorLinkType.M3U8
-                                        this.referer = url
-                                        this.headers = streamHeaders
-                                    }
-                                )
-                            }
+            val iframeQueue = Channel<PendingIframe>(Channel.UNLIMITED)
+            val workerCount = minOf(
+                totalServers,
+                SoloLatinoConcurrency.MAX_CONCURRENT_PELISSERIESHOY_IFRAMES
+            )
+            val workers = List(workerCount) {
+                launch {
+                    for (task in iframeQueue) {
+                        Log.d(TAG, "iframe START ${task.serverName}/${task.lang} url=${task.iframeUrl}")
+                        try {
+                            loadSourceNameExtractor(
+                                task.lang,
+                                task.iframeUrl,
+                                url,
+                                subtitleCallback,
+                                callback
+                            )
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Falló la extracción de ${task.serverName}/${task.lang}", e)
+                        } finally {
+                            Log.d(TAG, "iframe END ${task.serverName}/${task.lang}")
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
                     }
                 }
             }
+
+            try {
+                for ((lang, servers) in langServers) {
+                    for ((serverName, serverId) in servers) {
+                        val data = try {
+                            val srvClickRes = app.post(
+                                "$MAIN_URL/s.php",
+                                headers = postHeaders,
+                                cookies = activeCookies,
+                                data = form("click", v = serverId, includeTs = true)
+                            )
+                            Log.d(
+                                TAG,
+                                "click($serverName/$lang) -> code=${srvClickRes.code} body=${srvClickRes.text.take(200)}"
+                            )
+                            activeCookies = activeCookies + srvClickRes.cookies
+
+                            val r = app.post(
+                                "$MAIN_URL/s.php",
+                                headers = postHeaders,
+                                cookies = activeCookies,
+                                data = form("2", v = serverId)
+                            )
+                            Log.d(
+                                TAG,
+                                "resolve($serverName/$lang) -> code=${r.code} body=${r.text.take(300)}"
+                            )
+                            if (r.code != 200) continue
+                            r.parsedSafe<PlayerResolveResponse>() ?: continue
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Falló la resolución de $serverName/$lang", e)
+                            continue
+                        }
+
+                        try {
+                            val source = normalizeSourceServer(serverName)
+                            val name = standardSourceName(lang, serverName)
+                            val iframeUrl = data.url?.takeIf { it.isNotBlank() }
+                            val directPath = data.u?.takeIf { it.isNotBlank() }
+
+                            when {
+                                data.type == "iframe" && iframeUrl != null -> {
+                                    val sent = iframeQueue.trySend(
+                                        PendingIframe(lang, serverName, iframeUrl)
+                                    )
+                                    if (sent.isFailure) {
+                                        Log.w(TAG, "iframe descartado $serverName/$lang: cola cerrada")
+                                    }
+                                }
+                                data.type == "mp4" && directPath != null -> {
+                                    val streamUrl = directPath.absolute()
+                                    val streamHeaders = streamHeadersFor(url, isMp4 = true)
+                                    callback.invoke(
+                                        newExtractorLink(source, name, streamUrl) {
+                                            this.type = ExtractorLinkType.VIDEO
+                                            this.referer = url
+                                            this.headers = streamHeaders
+                                        }
+                                    )
+                                }
+                                directPath != null -> {
+                                    val streamUrl = proxyUrl(directPath.absolute(), data.sig)
+                                    val streamHeaders = streamHeadersFor(url, isMp4 = false)
+                                    callback.invoke(
+                                        newExtractorLink(source, name, streamUrl) {
+                                            this.type = ExtractorLinkType.M3U8
+                                            this.referer = url
+                                            this.headers = streamHeaders
+                                        }
+                                    )
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Falló la extracción de $serverName/$lang", e)
+                        }
+                    }
+                }
+            } finally {
+                iframeQueue.close()
+            }
+            workers.forEach { it.join() }
         }
     }
 

@@ -4,7 +4,6 @@ import android.util.Base64
 import android.util.Log
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.AppUtils
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -27,11 +26,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 object Embed69Extractor {
     private const val TAG = "SoloLatino"
     private const val MAX_ALTCHA_ATTEMPTS = 1024
-    private const val ALTCHA_TIMEOUT_MS = 20_000L
+    private const val ALTCHA_TIMEOUT_MS = SoloLatinoConcurrency.ALTCHA_TIMEOUT_MS
     private const val MAX_ALTCHA_COST = 100_000
     private const val MAX_ALTCHA_KEY_LENGTH = 128
     private val VOE_REDIRECT = Regex("""window\.location\.href\s*=\s*'([^']+)'""")
@@ -56,19 +57,28 @@ object Embed69Extractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val result = fetchHtml(url, referer)
-        if (result == null) {
-            Log.w(TAG, "EMBED69 step=load FAIL | reason=fetchHtml_null url=$url found=0 decrypted=0 extracted=0")
-            return
+        val completed = withTimeoutOrNull(SoloLatinoConcurrency.EMBED69_TIMEOUT_MS) {
+            val result = fetchHtml(url, referer)
+            if (result == null) {
+                Log.w(TAG, "EMBED69 step=load FAIL | reason=fetchHtml_null url=$url found=0 decrypted=0 extracted=0")
+                return@withTimeoutOrNull true
+            }
+            loadFromHtml(
+                html = result.html,
+                referer = url,
+                subtitleCallback = subtitleCallback,
+                callback = callback,
+                httpCode = result.httpCode,
+                sourceUrl = url,
+            )
+            true
         }
-        loadFromHtml(
-            html = result.html,
-            referer = url,
-            subtitleCallback = subtitleCallback,
-            callback = callback,
-            httpCode = result.httpCode,
-            sourceUrl = url,
-        )
+        if (completed == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=timeout | url=$url timeoutMs=${SoloLatinoConcurrency.EMBED69_TIMEOUT_MS}"
+            )
+        }
     }
 
     suspend fun loadFromDocument(
@@ -77,7 +87,16 @@ object Embed69Extractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        loadFromHtml(doc.html(), referer, subtitleCallback, callback)
+        val completed = withTimeoutOrNull(SoloLatinoConcurrency.EMBED69_TIMEOUT_MS) {
+            loadFromHtml(doc.html(), referer, subtitleCallback, callback)
+            true
+        }
+        if (completed == null) {
+            Log.w(
+                TAG,
+                "EMBED69 step=timeout | url=$referer timeoutMs=${SoloLatinoConcurrency.EMBED69_TIMEOUT_MS}"
+            )
+        }
     }
 
     private suspend fun loadFromHtml(
@@ -130,14 +149,16 @@ object Embed69Extractor {
             callback(link)
         }
 
-        parsed.amap { lang ->
+        val decryptedTargets = ArrayList<Pair<String?, String>>()
+        for (lang in parsed) {
             val langName = lang.videoLanguage ?: "?"
             totalEmbeds.addAndGet(lang.sortedEmbeds.size)
             val serverEntries = lang.sortedEmbeds.mapNotNull { server ->
                 server.link?.let { server to it }
             }
             withLinkCount.addAndGet(serverEntries.size)
-            val links = serverEntries.amap { (server, encrypted) ->
+            for ((server, encrypted) in serverEntries) {
+                currentCoroutineContext().ensureActive()
                 val decrypted = decryptAES(encrypted, aesKey)
                 if (decrypted == null) {
                     decryptFailedCount.incrementAndGet()
@@ -148,14 +169,22 @@ object Embed69Extractor {
                     )
                 } else {
                     decryptedCount.incrementAndGet()
+                    decryptedTargets.add(lang.videoLanguage to decrypted)
                 }
-                decrypted
             }
-            if (links.isNotEmpty()) {
-                links.filterNotNull().amap { decryptedUrl ->
-                    val serverEmitted = AtomicInteger(0)
+        }
+
+        var completed = false
+        try {
+            SoloLatinoConcurrency.forEachLimited(
+                items = decryptedTargets,
+                maxConcurrency = SoloLatinoConcurrency.MAX_CONCURRENT_EMBED69_SERVERS,
+            ) { (videoLanguage, decryptedUrl) ->
+                val langName = videoLanguage ?: "?"
+                val serverEmitted = AtomicInteger(0)
+                try {
                     loadServer(
-                        lang.videoLanguage,
+                        videoLanguage,
                         decryptedUrl,
                         referer,
                         subtitleCallback,
@@ -169,18 +198,28 @@ object Embed69Extractor {
                             "EMBED69 step=server EMPTY | http=$httpLabel lang=$langName url=$decryptedUrl"
                         )
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 step=server FAIL | http=$httpLabel lang=$langName url=$decryptedUrl " +
+                            "err=${e.javaClass.simpleName}: ${e.message}"
+                    )
                 }
             }
-        }
-
-        val summary = "EMBED69 step=done | http=$httpLabel url=$sourceUrl langs=${parsed.size} " +
-            "found=${totalEmbeds.get()} withLink=${withLinkCount.get()} " +
-            "decrypted=${decryptedCount.get()} decryptFailed=${decryptFailedCount.get()} " +
-            "extracted=${extractedCount.get()}"
-        if (extractedCount.get() == 0) {
-            Log.w(TAG, summary)
-        } else {
-            Log.d(TAG, summary)
+            completed = true
+        } finally {
+            val step = if (completed) "done" else "incomplete"
+            val summary = "EMBED69 step=$step | http=$httpLabel url=$sourceUrl langs=${parsed.size} " +
+                "found=${totalEmbeds.get()} withLink=${withLinkCount.get()} " +
+                "decrypted=${decryptedCount.get()} decryptFailed=${decryptFailedCount.get()} " +
+                "extracted=${extractedCount.get()}"
+            if (extractedCount.get() == 0 || !completed) {
+                Log.w(TAG, summary)
+            } else {
+                Log.d(TAG, summary)
+            }
         }
     }
 
@@ -317,7 +356,7 @@ object Embed69Extractor {
         minDifficulty: Int = 1,
         maxDifficulty: Int = 5,
         maxNonce: Long = MAX_ANUBIS_NONCE,
-        timeoutMs: Long = 15_000L,
+        timeoutMs: Long = SoloLatinoConcurrency.POW_TIMEOUT_MS,
         batchSize: Int = 16_384,
         logTag: String = "POW",
         checkCancelled: (() -> Unit)? = null,
@@ -373,22 +412,24 @@ object Embed69Extractor {
         minDifficulty: Int = 1,
         maxDifficulty: Int = 5,
         maxNonce: Long = MAX_ANUBIS_NONCE,
-        timeoutMs: Long = 15_000L,
+        timeoutMs: Long = SoloLatinoConcurrency.POW_TIMEOUT_MS,
         batchSize: Int = 16_384,
         logTag: String = "POW",
-    ): PowMatch? = withContext(Dispatchers.Default) {
-        val ctx = this.coroutineContext
-        findPowMatch(
-            challenge = challenge,
-            difficulty = difficulty,
-            minDifficulty = minDifficulty,
-            maxDifficulty = maxDifficulty,
-            maxNonce = maxNonce,
-            timeoutMs = timeoutMs,
-            batchSize = batchSize,
-            logTag = logTag,
-            checkCancelled = { ctx.ensureActive() },
-        )
+    ): PowMatch? = SoloLatinoConcurrency.withCpuPermit {
+        withContext(Dispatchers.Default) {
+            val ctx = this.coroutineContext
+            findPowMatch(
+                challenge = challenge,
+                difficulty = difficulty,
+                minDifficulty = minDifficulty,
+                maxDifficulty = maxDifficulty,
+                maxNonce = maxNonce,
+                timeoutMs = timeoutMs,
+                batchSize = batchSize,
+                logTag = logTag,
+                checkCancelled = { ctx.ensureActive() },
+            )
+        }
     }
 
     private suspend fun solveAnubisNonce(randomData: String, difficulty: Int): String? {
@@ -468,8 +509,27 @@ object Embed69Extractor {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        if (url.startsWith("https://voe.sx/") && loadVoe(lang, url, callback)) return
-        loadSourceNameExtractor(lang, url, referer, subtitleCallback, callback)
+        val skipFallback = if (url.startsWith("https://voe.sx/")) {
+            SoloLatinoConcurrency.withExtractorPermit {
+                val result = withTimeoutOrNull(SoloLatinoConcurrency.EXTRACTOR_TIMEOUT_MS) {
+                    loadVoe(lang, url, callback)
+                }
+                if (result == null) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 voe step=timeout | timeoutMs=${SoloLatinoConcurrency.EXTRACTOR_TIMEOUT_MS} url=$url"
+                    )
+                    true
+                } else {
+                    result
+                }
+            }
+        } else {
+            false
+        }
+        if (!skipFallback) {
+            loadSourceNameExtractor(lang, url, referer, subtitleCallback, callback)
+        }
     }
 
     private suspend fun loadVoe(
@@ -622,13 +682,15 @@ object Embed69Extractor {
     }
 
     private suspend fun solveAltchaAsync(challengeText: String): Pair<Long, String>? =
-        withContext(Dispatchers.Default) {
-            val ctx = this.coroutineContext
-            solveAltcha(
-                challengeText = challengeText,
-                timeoutMs = ALTCHA_TIMEOUT_MS,
-                checkCancelled = { ctx.ensureActive() },
-            )
+        SoloLatinoConcurrency.withCpuPermit {
+            withContext(Dispatchers.Default) {
+                val ctx = this.coroutineContext
+                solveAltcha(
+                    challengeText = challengeText,
+                    timeoutMs = ALTCHA_TIMEOUT_MS,
+                    checkCancelled = { ctx.ensureActive() },
+                )
+            }
         }
 
     private fun solveAltcha(
@@ -1001,54 +1063,65 @@ suspend fun loadSourceNameExtractor(
     subtitleCallback: (SubtitleFile) -> Unit,
     callback: (ExtractorLink) -> Unit,
 ) {
-    coroutineScope {
-        val channel = Channel<ExtractorLink>(Channel.UNLIMITED)
-        val usedNames = mutableSetOf<String>()
-        val consumer = launch {
-            for (link in channel) {
-                val isBaseClass = link.javaClass == ExtractorLink::class.java
-                if (!isBaseClass) {
-                    usedNames.add(link.name)
-                    Log.d(
-                        "SoloLatino",
-                        "RELABEL passThrough=true cls=${link.javaClass.simpleName} src=${link.source} " +
-                            "origName='${link.name}' quality=${link.quality} type=${link.type}"
-                    )
-                    callback.invoke(link)
-                } else {
-                    val baseName = standardSourceName(lang, link.source)
-                    val finalName = nextUniqueSourceName(baseName, link.quality, usedNames)
-                    Log.d(
-                        "SoloLatino",
-                        "RELABEL src=${link.source} origName='${link.name}' quality=${link.quality} " +
-                            "type=${link.type} cls=${link.javaClass.simpleName} -> '$finalName'"
-                    )
-                    callback.invoke(
-                        newExtractorLink(link.source, finalName, link.url) {
-                            this.quality = link.quality
-                            this.type = link.type
-                            this.referer = link.referer
-                            this.headers = link.headers
-                            this.extractorData = link.extractorData
-                        }
-                    )
+    SoloLatinoConcurrency.withExtractorPermit {
+        coroutineScope {
+            val channel = Channel<ExtractorLink>(Channel.UNLIMITED)
+            val usedNames = mutableSetOf<String>()
+            val consumer = launch {
+                for (link in channel) {
+                    val isBaseClass = link.javaClass == ExtractorLink::class.java
+                    if (!isBaseClass) {
+                        usedNames.add(link.name)
+                        Log.d(
+                            "SoloLatino",
+                            "RELABEL passThrough=true cls=${link.javaClass.simpleName} src=${link.source} " +
+                                "origName='${link.name}' quality=${link.quality} type=${link.type}"
+                        )
+                        callback.invoke(link)
+                    } else {
+                        val baseName = standardSourceName(lang, link.source)
+                        val finalName = nextUniqueSourceName(baseName, link.quality, usedNames)
+                        Log.d(
+                            "SoloLatino",
+                            "RELABEL src=${link.source} origName='${link.name}' quality=${link.quality} " +
+                                "type=${link.type} cls=${link.javaClass.simpleName} -> '$finalName'"
+                        )
+                        callback.invoke(
+                            newExtractorLink(link.source, finalName, link.url) {
+                                this.quality = link.quality
+                                this.type = link.type
+                                this.referer = link.referer
+                                this.headers = link.headers
+                                this.extractorData = link.extractorData
+                            }
+                        )
+                    }
                 }
             }
-        }
-        try {
-            loadExtractor(fixHostsLinks(url), referer, subtitleCallback) { link ->
-                val result = channel.trySend(link)
-                if (result.isFailure) {
+            try {
+                val finished = withTimeoutOrNull(SoloLatinoConcurrency.EXTRACTOR_TIMEOUT_MS) {
+                    loadExtractor(fixHostsLinks(url), referer, subtitleCallback) { link ->
+                        val result = channel.trySend(link)
+                        if (result.isFailure) {
+                            Log.w(
+                                "SoloLatino",
+                                "RELABEL dropped src=${link.source} name='${link.name}': canal cerrado o fallo al encolar"
+                            )
+                        }
+                    }
+                    true
+                }
+                if (finished == null) {
                     Log.w(
                         "SoloLatino",
-                        "RELABEL dropped src=${link.source} name='${link.name}': canal cerrado o fallo al encolar"
+                        "RELABEL TIMEOUT tras ${SoloLatinoConcurrency.EXTRACTOR_TIMEOUT_MS}ms url=$url"
                     )
                 }
+            } finally {
+                channel.close()
             }
-        } finally {
-            channel.close()
+            consumer.join()
         }
-        consumer.join()
     }
 }
 
