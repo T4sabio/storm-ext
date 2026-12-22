@@ -1293,6 +1293,8 @@ object SoloLatinoSettingsDialog {
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
+        
+        var syncController: DialogLifecycleController? = null
 
         refreshBtn.setOnClickListener {
             val controller = syncController ?: return@setOnClickListener
@@ -1893,8 +1895,6 @@ object SoloLatinoSettingsDialog {
         }
 
         lateinit var renderPlatformRows: () -> Unit
-        
-        var syncController: DialogLifecycleController? = null
 
         renderPlatformRows = {
             listContainer.removeAllViews()
