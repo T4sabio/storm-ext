@@ -50,17 +50,41 @@ class SoloLatinoProvider : MainAPI() {
     override val mainPage: List<MainPageData>
         get() = SoloLatinoSectionStore.getEnabledMainPage()
 
+    private val blockChallengeIdRegex = Regex(
+        """\bid\s*=\s*["'](?:anubis_challenge|challenge-error-text|challenge-running|cf-error-details)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val htmlTitleRegex = Regex(
+        """<title[^>]*>(.*?)</title>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val xupalacePlayerRegex =
+        """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
+
+    private fun isCfChallenge(cfMitigated: String?): Boolean =
+        cfMitigated?.equals("challenge", ignoreCase = true) == true
+
+    private fun isBlockTitle(pageTitle: String): Boolean {
+        val title = pageTitle.trim()
+        return title.equals("Just a moment...", ignoreCase = true) ||
+            title.equals("Un momento...", ignoreCase = true) ||
+            title.contains("Attention Required! | Cloudflare", ignoreCase = true) ||
+            title.equals("Access denied", ignoreCase = true) ||
+            title.equals("Acceso denegado", ignoreCase = true) ||
+            title.equals("Making sure you're not a bot!", ignoreCase = true)
+    }
+
     private fun httpFailureMessage(
         context: String,
         url: String,
         code: Int,
         cfMitigated: String?,
     ): String? {
+        if (isCfChallenge(cfMitigated)) {
+            return "$context: bloqueo anti-bot (cf-mitigated=$cfMitigated, HTTP $code) en $url"
+        }
         if (code !in 200..299) {
             return "$context: HTTP $code en $url"
-        }
-        if (cfMitigated?.equals("challenge", ignoreCase = true) == true) {
-            return "$context: bloqueo anti-bot (cf-mitigated=$cfMitigated) en $url"
         }
         return null
     }
@@ -74,16 +98,81 @@ class SoloLatinoProvider : MainAPI() {
             "script#anubis_challenge, #challenge-error-text, #challenge-running, #cf-error-details"
         ) != null
         val pageTitle = doc.title().trim()
-        val isBlockTitle = pageTitle.equals("Just a moment...", ignoreCase = true) ||
-            pageTitle.equals("Un momento...", ignoreCase = true) ||
-            pageTitle.contains("Attention Required! | Cloudflare", ignoreCase = true) ||
-            pageTitle.equals("Access denied", ignoreCase = true) ||
-            pageTitle.equals("Acceso denegado", ignoreCase = true)
-        return if (hasChallengeNode || isBlockTitle) {
+        return if (hasChallengeNode || isBlockTitle(pageTitle)) {
             "$context: página de bloqueo/desafío ('$pageTitle') en $url"
         } else {
             null
         }
+    }
+
+    private fun detectChallengeHtml(
+        context: String,
+        url: String,
+        html: String,
+    ): String? {
+        val idMatch = blockChallengeIdRegex.find(html)
+        if (idMatch != null) {
+            return "$context: página de bloqueo/desafío (${idMatch.value}) en $url"
+        }
+        val rawTitle = htmlTitleRegex.find(html)?.groupValues?.get(1)
+            ?.replace("&#39;", "'")
+            ?.replace("&#x27;", "'", ignoreCase = true)
+            ?.replace("&apos;", "'", ignoreCase = true)
+            ?.trim()
+            .orEmpty()
+        return if (isBlockTitle(rawTitle)) {
+            "$context: página de bloqueo/desafío ('$rawTitle') en $url"
+        } else {
+            null
+        }
+    }
+
+    private fun validateSubEndpointResponse(
+        context: String,
+        requestUrl: String,
+        finalUrl: String,
+        code: Int,
+        cfMitigated: String?,
+        retryAfter: String?,
+        contentType: String?,
+        body: String,
+        failedHttp: java.util.concurrent.atomic.AtomicInteger,
+    ): Boolean {
+        val finalPart = if (finalUrl.isNotBlank() && finalUrl != requestUrl) " finalUrl=$finalUrl" else ""
+        val retryPart = if (!retryAfter.isNullOrBlank()) " retryAfter=$retryAfter" else ""
+        val typePart = if (!contentType.isNullOrBlank()) " contentType=$contentType" else ""
+
+        if (isCfChallenge(cfMitigated)) {
+            failedHttp.incrementAndGet()
+            Log.w(
+                "SoloLatino",
+                "$context CF_CHALLENGE | http=$code url=$requestUrl$finalPart " +
+                    "cfMitigated=$cfMitigated$retryPart"
+            )
+            return false
+        }
+        if (code !in 200..299) {
+            failedHttp.incrementAndGet()
+            Log.w(
+                "SoloLatino",
+                "$context HTTP_FAIL | http=$code url=$requestUrl$finalPart" +
+                    "$retryPart$typePart body=${body.take(200)}"
+            )
+            return false
+        }
+        if (body.isBlank()) {
+            Log.w(
+                "SoloLatino",
+                "$context EMPTY_BODY | http=$code url=$requestUrl$finalPart$typePart"
+            )
+            return false
+        }
+        detectChallengeHtml(context, finalUrl.ifBlank { requestUrl }, body)?.let { err ->
+            failedHttp.incrementAndGet()
+            Log.w("SoloLatino", "$err | http=$code$typePart")
+            return false
+        }
+        return true
     }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -374,6 +463,7 @@ class SoloLatinoProvider : MainAPI() {
         refererUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
+        failedHttp: java.util.concurrent.atomic.AtomicInteger,
     ) {
         val embedHeaders = mapOf(
             "User-Agent" to browserUserAgent,
@@ -394,9 +484,31 @@ class SoloLatinoProvider : MainAPI() {
                 PelisserieshoyExtractor.load(resolvedUrl, subtitleCallback, callback)
             }
             resolvedUrl.startsWith("https://xupalace.org/video") -> {
-                val html = app.get(resolvedUrl, headers = embedHeaders).document.html()
-                val regex = """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
-                val links = regex.findAll(html).map { it.groupValues[2] }.toList()
+                val res = app.get(resolvedUrl, headers = embedHeaders)
+                val body = res.text
+                val finalUrl = res.url.ifBlank { resolvedUrl }
+                if (!validateSubEndpointResponse(
+                        context = "LINKS xupalace",
+                        requestUrl = resolvedUrl,
+                        finalUrl = finalUrl,
+                        code = res.code,
+                        cfMitigated = res.headers["cf-mitigated"],
+                        retryAfter = res.headers["retry-after"],
+                        contentType = res.headers["content-type"],
+                        body = body,
+                        failedHttp = failedHttp,
+                    )
+                ) {
+                    return
+                }
+                val links = xupalacePlayerRegex.findAll(body)
+                    .map { it.groupValues[2].trim() }
+                    .filter { it.isNotBlank() }
+                    .toList()
+                Log.d(
+                    "SoloLatino",
+                    "LINKS xupalace code=${res.code} url=$finalUrl links=${links.size}"
+                )
                 SoloLatinoConcurrency.forEachLimited(
                     items = links,
                     maxConcurrency = SoloLatinoConcurrency.MAX_CONCURRENT_XUPALACE_LINKS,
@@ -405,9 +517,30 @@ class SoloLatinoProvider : MainAPI() {
                 }
             }
             else -> {
-                val iframeSrc = app.get(resolvedUrl, headers = embedHeaders)
-                    .document.selectFirst("iframe")?.attr("src")
-                Log.d("SoloLatino", "LINKS else iframe=$iframeSrc")
+                val res = app.get(resolvedUrl, headers = embedHeaders)
+                val body = res.text
+                val finalUrl = res.url.ifBlank { resolvedUrl }
+                if (!validateSubEndpointResponse(
+                        context = "LINKS else",
+                        requestUrl = resolvedUrl,
+                        finalUrl = finalUrl,
+                        code = res.code,
+                        cfMitigated = res.headers["cf-mitigated"],
+                        retryAfter = res.headers["retry-after"],
+                        contentType = res.headers["content-type"],
+                        body = body,
+                        failedHttp = failedHttp,
+                    )
+                ) {
+                    return
+                }
+                val iframeSrc = res.document.selectFirst("iframe")?.attr("src")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+                Log.d(
+                    "SoloLatino",
+                    "LINKS else code=${res.code} url=$finalUrl iframe=$iframeSrc"
+                )
                 iframeSrc?.let {
                     loadSourceNameExtractor(groupLang, it, refererUrl, subtitleCallback, callback)
                 }
@@ -440,7 +573,7 @@ class SoloLatinoProvider : MainAPI() {
         Log.d("SoloLatino", "LINKS DONE emitted=${emitted.get()} failedHttp=${failedHttp.get()}")
         if (emitted.get() == 0 && failedHttp.get() > 0) {
             throw ErrorLoadingException(
-                "LINKS: ${failedHttp.get()} petición(es) de servidor devolvieron error HTTP"
+                "LINKS: ${failedHttp.get()} petición(es) de servidor devolvieron error HTTP o bloqueo anti-bot"
             )
         }
         return emitted.get() > 0
@@ -628,7 +761,8 @@ class SoloLatinoProvider : MainAPI() {
                             resolvedType,
                             data,
                             subtitleCallback,
-                            trackedCallback
+                            trackedCallback,
+                            failedHttp,
                         )
                     } catch (e: CancellationException) {
                         throw e
@@ -677,7 +811,8 @@ class SoloLatinoProvider : MainAPI() {
                                     response.type,
                                     data,
                                     subtitleCallback,
-                                    trackedCallback
+                                    trackedCallback,
+                                    failedHttp,
                                 )
                             }
                         }
