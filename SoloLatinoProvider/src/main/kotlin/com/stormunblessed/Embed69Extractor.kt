@@ -742,30 +742,128 @@ object Embed69Extractor {
         }
     }
 
+    private fun validateVoeResponse(
+        step: String,
+        requestUrl: String,
+        finalUrl: String,
+        code: Int,
+        cfMitigated: String?,
+        retryAfter: String?,
+        contentType: String?,
+        body: String,
+        extra: String = "",
+    ): Boolean {
+        val extraPart = if (extra.isNotBlank()) " $extra" else ""
+        val finalPart = if (finalUrl.isNotBlank() && finalUrl != requestUrl) " finalUrl=$finalUrl" else ""
+        val retryPart = if (!retryAfter.isNullOrBlank()) " retryAfter=$retryAfter" else ""
+        val typePart = if (!contentType.isNullOrBlank()) " contentType=$contentType" else ""
+
+        if (isCfChallenge(cfMitigated)) {
+            Log.w(
+                TAG,
+                "EMBED69 voe step=$step CF_CHALLENGE | http=$code url=$requestUrl$finalPart" +
+                    "$extraPart cfMitigated=$cfMitigated$retryPart"
+            )
+            return false
+        }
+        if (code !in 200..299) {
+            Log.w(
+                TAG,
+                "EMBED69 voe step=$step HTTP_FAIL | http=$code url=$requestUrl$finalPart" +
+                    "$extraPart$retryPart$typePart body=${body.take(200)}"
+            )
+            return false
+        }
+        if (body.isBlank()) {
+            Log.w(
+                TAG,
+                "EMBED69 voe step=$step EMPTY_BODY | http=$code url=$requestUrl$finalPart" +
+                    "$extraPart$typePart"
+            )
+            return false
+        }
+        detectBlockReason(body, cfMitigated)?.let { reason ->
+            Log.w(
+                TAG,
+                "EMBED69 voe step=$step BLOCKED_PAGE | http=$code url=$requestUrl$finalPart" +
+                    "$extraPart reason=$reason$typePart"
+            )
+            return false
+        }
+        return true
+    }
+
     private suspend fun loadVoe(
         lang: String?,
         url: String,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var target = url
+        var lastRequestUrl = url
+        var currentStep = "initial"
         var lastHttpCode = -1
         try {
+            // 1) Página inicial
             var response = app.get(url)
             lastHttpCode = response.code
-            val redirect = VOE_REDIRECT.find(response.text)?.groupValues?.get(1)
+            var responseText = response.text
+            if (!validateVoeResponse(
+                    step = currentStep,
+                    requestUrl = url,
+                    finalUrl = response.url,
+                    code = response.code,
+                    cfMitigated = response.headers["cf-mitigated"],
+                    retryAfter = response.headers["retry-after"],
+                    contentType = response.headers["content-type"],
+                    body = responseText,
+                )
+            ) {
+                return false
+            }
+
+            // 2) Redirección JS (si existe)
+            val redirect = VOE_REDIRECT.find(responseText)?.groupValues?.get(1)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
             if (redirect != null) {
                 Log.d(TAG, "EMBED69 voe step=redirect | http=${response.code} from=$url to=$redirect")
+                currentStep = "redirect"
                 target = redirect
+                lastRequestUrl = target
+                lastHttpCode = -1
                 response = app.get(target)
                 lastHttpCode = response.code
-            } else {
-                target = response.url
+                responseText = response.text
+                if (!validateVoeResponse(
+                        step = currentStep,
+                        requestUrl = target,
+                        finalUrl = response.url,
+                        code = response.code,
+                        cfMitigated = response.headers["cf-mitigated"],
+                        retryAfter = response.headers["retry-after"],
+                        contentType = response.headers["content-type"],
+                        body = responseText,
+                        extra = "from=$url",
+                    )
+                ) {
+                    return false
+                }
             }
+            target = response.url.takeIf { it.isNotBlank() } ?: target
             var cookies = response.cookies
 
-            if (response.text.contains("altcha-widget")) {
-                val token = response.document.selectFirst("input[name=_token]")?.attr("value")
-                val challengeUrl = response.document.selectFirst("altcha-widget")?.attr("challenge")
+            // 3) Reto ALTCHA (si la página renderiza el widget)
+            val pageDoc = response.document
+            val altchaWidget = if (responseText.contains("altcha-widget")) {
+                pageDoc.selectFirst("altcha-widget")
+            } else {
+                null
+            }
+            var finalDoc = pageDoc
+
+            if (altchaWidget != null) {
+                val token = pageDoc.selectFirst("input[name=_token]")?.attr("value")
+                val challengeUrl = altchaWidget.attr("challenge")
                 if (token.isNullOrBlank() || challengeUrl.isNullOrBlank()) {
                     Log.w(
                         TAG,
@@ -775,16 +873,36 @@ object Embed69Extractor {
                     return false
                 }
 
+                currentStep = "altcha_challenge"
+                lastRequestUrl = challengeUrl
+                lastHttpCode = -1
                 val challengeResponse = app.get(challengeUrl, referer = target, cookies = cookies)
                 lastHttpCode = challengeResponse.code
-                cookies = cookies + challengeResponse.cookies
                 val challengeText = challengeResponse.text
+                val challengeContentType = challengeResponse.headers["content-type"]
+                if (!validateVoeResponse(
+                        step = currentStep,
+                        requestUrl = challengeUrl,
+                        finalUrl = challengeResponse.url,
+                        code = challengeResponse.code,
+                        cfMitigated = challengeResponse.headers["cf-mitigated"],
+                        retryAfter = challengeResponse.headers["retry-after"],
+                        contentType = challengeContentType,
+                        body = challengeText,
+                        extra = "pageUrl=$target",
+                    )
+                ) {
+                    return false
+                }
+                cookies = cookies + challengeResponse.cookies
+
                 val solution = solveAltchaAsync(challengeText)
                 if (solution == null) {
                     Log.w(
                         TAG,
                         "EMBED69 voe step=altcha_solve FAIL | http=${challengeResponse.code} url=$target " +
-                            "challengeUrl=$challengeUrl body=${challengeText.take(200)}"
+                            "challengeUrl=$challengeUrl contentType=${challengeContentType.orEmpty()} " +
+                            "body=${challengeText.take(200)}"
                     )
                     return false
                 }
@@ -813,10 +931,12 @@ object Embed69Extractor {
                     Base64.encodeToString(payload.toByteArray(Charsets.UTF_8), Base64.NO_WRAP),
                     "UTF-8"
                 )
-                val origin = runCatching {
-                    URI(target).let { "${it.scheme}://${it.host}" }
-                }.getOrNull()
+                val origin = extractOrigin(target)
 
+                // 4) Envío POST del reto ALTCHA
+                currentStep = "altcha_post"
+                lastRequestUrl = target
+                lastHttpCode = -1
                 response = app.post(
                     target,
                     headers = if (origin != null) mapOf("Origin" to origin) else emptyMap(),
@@ -825,14 +945,40 @@ object Embed69Extractor {
                     data = mapOf("_token" to token, "access" to "0", "altcha" to encodedPayload)
                 )
                 lastHttpCode = response.code
+                responseText = response.text
+                if (!validateVoeResponse(
+                        step = currentStep,
+                        requestUrl = target,
+                        finalUrl = response.url,
+                        code = response.code,
+                        cfMitigated = response.headers["cf-mitigated"],
+                        retryAfter = response.headers["retry-after"],
+                        contentType = response.headers["content-type"],
+                        body = responseText,
+                    )
+                ) {
+                    return false
+                }
+                target = response.url.takeIf { it.isNotBlank() } ?: target
+                finalDoc = response.document
+                val stillAltcha = responseText.contains("altcha-widget") &&
+                    finalDoc.selectFirst("altcha-widget") != null
                 Log.d(
                     TAG,
-                    "EMBED69 voe step=altcha_post | http=${response.code} url=$target " +
-                        "stillAltcha=${response.text.contains("altcha-widget")}"
+                    "EMBED69 voe step=altcha_post | http=${response.code} url=$target stillAltcha=$stillAltcha"
                 )
+                if (stillAltcha) {
+                    Log.w(
+                        TAG,
+                        "EMBED69 voe step=altcha_post STILL_ALTCHA | http=${response.code} url=$target"
+                    )
+                    return false
+                }
             }
 
-            val jsonScripts = response.document.select("script[type=application/json]")
+            currentStep = "parse_config"
+            lastRequestUrl = target
+            val jsonScripts = finalDoc.select("script[type=application/json]")
             var configText: String? = null
             for (element in jsonScripts) {
                 val first = AppUtils.tryParseJson<List<String>>(element.html())?.firstOrNull()
@@ -884,7 +1030,8 @@ object Embed69Extractor {
         } catch (e: Exception) {
             Log.e(
                 TAG,
-                "EMBED69 voe step=exception | http=$lastHttpCode url=$target err=${e.javaClass.simpleName}: ${e.message}",
+                "EMBED69 voe step=$currentStep exception | http=$lastHttpCode url=$lastRequestUrl " +
+                    "err=${e.javaClass.simpleName}: ${e.message}",
                 e
             )
             return false
