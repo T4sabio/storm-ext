@@ -51,6 +51,17 @@ object Embed69Extractor {
     )
     private const val MAX_ANUBIS_NONCE = 8_000_000L
 
+    private val ANUBIS_CHALLENGE_HTTP_CODES = setOf(401, 403, 503)
+    private val ANUBIS_PASS_REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+    private val BLOCK_CHALLENGE_ID = Regex(
+        """\bid\s*=\s*["'](?:anubis_challenge|challenge-error-text|challenge-running|cf-error-details)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val HTML_TITLE = Regex(
+        """<title[^>]*>(.*?)</title>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    
     suspend fun load(
         url: String,
         referer: String,
@@ -230,16 +241,145 @@ object Embed69Extractor {
      */
     private data class HtmlFetchResult(val html: String, val httpCode: Int)
 
+    private data class HttpSnapshot(
+        val code: Int,
+        val finalUrl: String,
+        val text: String,
+        val cookies: Map<String, String>,
+        val cfMitigated: String?,
+    )
+
+    private suspend fun safeGet(
+        step: String,
+        url: String,
+        referer: String? = null,
+        cookies: Map<String, String> = emptyMap(),
+        allowRedirects: Boolean = true,
+    ): HttpSnapshot? {
+        return try {
+            val res = app.get(
+                url,
+                referer = referer,
+                cookies = cookies,
+                allowRedirects = allowRedirects,
+            )
+            HttpSnapshot(
+                code = res.code,
+                finalUrl = res.url,
+                text = res.text,
+                cookies = res.cookies,
+                cfMitigated = res.headers["cf-mitigated"],
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(
+                TAG,
+                "EMBED69 step=$step NET_FAIL | url=$url err=${e.javaClass.simpleName}: ${e.message}"
+            )
+            null
+        }
+    }
+
+    private fun extractOrigin(rawUrl: String): String? = runCatching {
+        val uri = URI(rawUrl)
+        val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" }
+            ?: return@runCatching null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val port = uri.port
+        val needsPort = port != -1 &&
+            !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+        if (needsPort) "$scheme://$host:$port" else "$scheme://$host"
+    }.getOrNull()
+
+    private fun isCfChallenge(cfMitigated: String?): Boolean =
+        cfMitigated?.equals("challenge", ignoreCase = true) == true
+
+    private fun detectBlockReason(html: String, cfMitigated: String?): String? {
+        if (isCfChallenge(cfMitigated)) {
+            return "cf-mitigated=$cfMitigated"
+        }
+        val idMatch = BLOCK_CHALLENGE_ID.find(html)
+        if (idMatch != null) {
+            return "challenge_node(${idMatch.value})"
+        }
+        val title = HTML_TITLE.find(html)?.groupValues?.get(1)
+            ?.replace("&#39;", "'")
+            ?.replace("&#x27;", "'", ignoreCase = true)
+            ?.replace("&apos;", "'", ignoreCase = true)
+            ?.trim()
+            .orEmpty()
+        val isBlockTitle = title.equals("Just a moment...", ignoreCase = true) ||
+            title.equals("Un momento...", ignoreCase = true) ||
+            title.contains("Attention Required! | Cloudflare", ignoreCase = true) ||
+            title.equals("Access denied", ignoreCase = true) ||
+            title.equals("Acceso denegado", ignoreCase = true) ||
+            title.equals("Making sure you're not a bot!", ignoreCase = true)
+        return if (isBlockTitle) "block_title('$title')" else null
+    }
+
     private suspend fun fetchHtml(url: String, referer: String?): HtmlFetchResult? {
-        val first = app.get(url, referer = referer)
+        val first = safeGet("fetch_initial", url, referer = referer) ?: return null
         val firstHtml = first.text
         Log.d(
             TAG,
-            "EMBED69 step=fetch_initial | http=${first.code} url=$url finalUrl=${first.url} " +
+            "EMBED69 step=fetch_initial | http=${first.code} url=$url finalUrl=${first.finalUrl} " +
                 "len=${firstHtml.length} cookies=${first.cookies.keys}"
         )
+
+        if (isCfChallenge(first.cfMitigated)) {
+            Log.w(
+                TAG,
+                "EMBED69 step=fetch_initial CF_CHALLENGE | http=${first.code} url=$url " +
+                    "cfMitigated=${first.cfMitigated}"
+            )
+            return null
+        }
+
         val challengeJson = ANUBIS_CHALLENGE.find(firstHtml)?.groupValues?.get(1)
-            ?: return HtmlFetchResult(firstHtml, first.code)
+        if (challengeJson == null) {
+            if (first.code !in 200..299) {
+                Log.w(
+                    TAG,
+                    "EMBED69 step=fetch_initial HTTP_FAIL | http=${first.code} url=$url " +
+                        "finalUrl=${first.finalUrl} body=${firstHtml.take(200)}"
+                )
+                return null
+            }
+            detectBlockReason(firstHtml, first.cfMitigated)?.let { reason ->
+                Log.w(
+                    TAG,
+                    "EMBED69 step=fetch_initial BLOCKED_PAGE | http=${first.code} url=$url " +
+                        "finalUrl=${first.finalUrl} reason=$reason"
+                )
+                return null
+            }
+            if (firstHtml.isBlank()) {
+                Log.w(
+                    TAG,
+                    "EMBED69 step=fetch_initial EMPTY_BODY | http=${first.code} url=$url " +
+                        "finalUrl=${first.finalUrl}"
+                )
+                return null
+            }
+            return HtmlFetchResult(firstHtml, first.code)
+        }
+
+        if (first.code !in 200..299 && first.code !in ANUBIS_CHALLENGE_HTTP_CODES) {
+            Log.w(
+                TAG,
+                "EMBED69 step=fetch_initial CHALLENGE_HTTP_FAIL | http=${first.code} url=$url " +
+                    "finalUrl=${first.finalUrl} body=${firstHtml.take(200)}"
+            )
+            return null
+        }
+        if (first.code !in 200..299) {
+            Log.d(
+                TAG,
+                "EMBED69 step=anubis_detected | http=${first.code} url=$url (se intentará resolver reto)"
+            )
+        }
+
         val page = AppUtils.tryParseJson<AnubisPage>(challengeJson)
         if (page == null) {
             Log.w(
@@ -247,18 +387,18 @@ object Embed69Extractor {
                 "EMBED69 step=anubis_parse FAIL | http=${first.code} url=$url " +
                     "len=${challengeJson.length} sample=${challengeJson.take(200)}"
             )
-            return HtmlFetchResult(firstHtml, first.code)
+            return null
         }
         val challenge = page.challenge
-        val id = challenge?.id
-        val randomData = challenge?.randomData
-        if (challenge == null || id == null || randomData == null) {
+        val id = challenge?.id?.takeIf { it.isNotBlank() }
+        val randomData = challenge?.randomData?.takeIf { it.isNotBlank() }
+        if (id == null || randomData == null) {
             Log.w(
                 TAG,
                 "EMBED69 step=anubis_fields FAIL | http=${first.code} url=$url " +
                     "hasChallenge=${challenge != null} hasId=${id != null} hasRandomData=${randomData != null}"
             )
-            return HtmlFetchResult(firstHtml, first.code)
+            return null
         }
         val difficulty = page.rules?.difficulty ?: 4
         val nonce = solveAnubisNonce(randomData, difficulty)
@@ -266,59 +406,129 @@ object Embed69Extractor {
             Log.w(TAG, "EMBED69 step=anubis_pow FAIL | http=${first.code} url=$url difficulty=$difficulty")
             return null
         }
-        val origin = runCatching { URI(url).let { "${it.scheme}://${it.host}" } }.getOrNull()
+        val targetUrl = first.finalUrl.takeIf { extractOrigin(it) != null } ?: url
+        val origin = extractOrigin(targetUrl)
         if (origin == null) {
-            Log.w(TAG, "EMBED69 step=anubis_origin FAIL | http=${first.code} url=$url")
+            Log.w(TAG, "EMBED69 step=anubis_origin FAIL | http=${first.code} url=$url finalUrl=${first.finalUrl}")
             return null
         }
         val query = listOf(
             "id" to id,
             "response" to sha256Hex(randomData + nonce),
             "nonce" to nonce,
-            "redir" to url,
+            "redir" to targetUrl,
             "elapsedTime" to "1500",
         ).joinToString("&") { (key, value) ->
             "$key=${URLEncoder.encode(value, "UTF-8")}"
         }
-        val pass = app.get(
-            "$origin/.within.website/x/cmd/anubis/api/pass-challenge?$query",
-            referer = url,
+        val passUrl = "$origin/.within.website/x/cmd/anubis/api/pass-challenge?$query"
+        val pass = safeGet(
+            step = "anubis_pass",
+            url = passUrl,
+            referer = targetUrl,
             cookies = first.cookies,
             allowRedirects = false,
-        )
+        ) ?: return null
+
         val changedCookieKeys = pass.cookies.filter { (k, v) -> first.cookies[k] != v }.keys
         val cookies = first.cookies + pass.cookies
         Log.d(
             TAG,
-            "EMBED69 step=anubis_pass | http=${pass.code} url=$url " +
+            "EMBED69 step=anubis_pass | http=${pass.code} url=$targetUrl " +
                 "firstCookies=${first.cookies.keys} passCookies=${pass.cookies.keys} changedCookies=$changedCookieKeys"
         )
+        if (isCfChallenge(pass.cfMitigated)) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_pass CF_CHALLENGE | http=${pass.code} url=$targetUrl " +
+                    "cfMitigated=${pass.cfMitigated}"
+            )
+            return null
+        }
+        val passStatusOk = pass.code in 200..299 || pass.code in ANUBIS_PASS_REDIRECT_CODES
+        if (!passStatusOk) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_pass HTTP_FAIL | http=${pass.code} url=$targetUrl " +
+                    "body=${pass.text.take(200)}"
+            )
+            return null
+        }
+        if (pass.code in 200..299) {
+            detectBlockReason(pass.text, pass.cfMitigated)?.let { reason ->
+                Log.w(
+                    TAG,
+                    "EMBED69 step=anubis_pass BLOCKED_BODY | http=${pass.code} url=$targetUrl reason=$reason"
+                )
+                return null
+            }
+        }
         if (pass.cookies.isEmpty() || changedCookieKeys.isEmpty()) {
             Log.w(
                 TAG,
-                "EMBED69 step=anubis_pass NO_CHANGED_COOKIES | http=${pass.code} url=$url " +
+                "EMBED69 step=anubis_pass NO_CHANGED_COOKIES | http=${pass.code} url=$targetUrl " +
                     "firstCookies=${first.cookies.keys} passCookies=${pass.cookies.keys} body=${pass.text.take(200)}"
             )
         }
         if (cookies.isEmpty()) {
-            Log.w(TAG, "EMBED69 step=anubis_cookies EMPTY | http=${pass.code} url=$url")
+            Log.w(TAG, "EMBED69 step=anubis_cookies EMPTY | http=${pass.code} url=$targetUrl")
             return null
         }
-        val second = app.get(url, referer = referer, cookies = cookies)
+
+        val second = safeGet(
+            step = "anubis_retry",
+            url = targetUrl,
+            referer = referer,
+            cookies = cookies,
+        ) ?: return null
         val secondHtml = second.text
+
+        if (isCfChallenge(second.cfMitigated)) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_retry CF_CHALLENGE | http=${second.code} passHttp=${pass.code} " +
+                    "url=$targetUrl cfMitigated=${second.cfMitigated}"
+            )
+            return null
+        }
+        if (second.code !in 200..299) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_retry HTTP_FAIL | http=${second.code} passHttp=${pass.code} " +
+                    "url=$targetUrl body=${secondHtml.take(200)}"
+            )
+            return null
+        }
         if (ANUBIS_CHALLENGE.containsMatchIn(secondHtml)) {
             Log.w(
                 TAG,
                 "EMBED69 step=anubis_retry STILL_CHALLENGED | http=${second.code} passHttp=${pass.code} " +
-                    "url=$url len=${secondHtml.length} cookies=${cookies.keys}"
+                    "url=$targetUrl len=${secondHtml.length} cookies=${cookies.keys}"
             )
-        } else {
-            Log.d(
-                TAG,
-                "EMBED69 step=anubis_retry OK | http=${second.code} passHttp=${pass.code} " +
-                    "url=$url len=${secondHtml.length}"
-            )
+            return null
         }
+        detectBlockReason(secondHtml, second.cfMitigated)?.let { reason ->
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_retry BLOCKED_PAGE | http=${second.code} passHttp=${pass.code} " +
+                    "url=$targetUrl reason=$reason"
+            )
+            return null
+        }
+        if (secondHtml.isBlank()) {
+            Log.w(
+                TAG,
+                "EMBED69 step=anubis_retry EMPTY_BODY | http=${second.code} passHttp=${pass.code} " +
+                    "url=$targetUrl"
+            )
+            return null
+        }
+
+        Log.d(
+            TAG,
+            "EMBED69 step=anubis_retry OK | http=${second.code} passHttp=${pass.code} " +
+                "url=$targetUrl len=${secondHtml.length}"
+        )
         return HtmlFetchResult(secondHtml, second.code)
     }
 
