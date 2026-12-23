@@ -1419,13 +1419,15 @@ suspend fun loadSourceNameExtractor(
     referer: String? = null,
     subtitleCallback: (SubtitleFile) -> Unit,
     callback: (ExtractorLink) -> Unit,
-) {
-    SoloLatinoConcurrency.withExtractorPermit {
+): Boolean {
+    return SoloLatinoConcurrency.withExtractorPermit {
         coroutineScope {
             val channel = Channel<ExtractorLink>(Channel.UNLIMITED)
             val usedNames = mutableSetOf<String>()
+            var emittedCount = 0
             val consumer = launch {
                 for (link in channel) {
+                    emittedCount++
                     val isBaseClass = link.javaClass == ExtractorLink::class.java
                     if (!isBaseClass) {
                         usedNames.add(link.name)
@@ -1455,6 +1457,7 @@ suspend fun loadSourceNameExtractor(
                     }
                 }
             }
+            var handled = false
             try {
                 val finished = withTimeoutOrNull(SoloLatinoConcurrency.EXTRACTOR_TIMEOUT_MS) {
                     loadExtractor(fixHostsLinks(url), referer, subtitleCallback) { link ->
@@ -1466,18 +1469,22 @@ suspend fun loadSourceNameExtractor(
                             )
                         }
                     }
-                    true
                 }
                 if (finished == null) {
                     Log.w(
                         "SoloLatino",
                         "RELABEL TIMEOUT tras ${SoloLatinoConcurrency.EXTRACTOR_TIMEOUT_MS}ms url=$url"
                     )
+                    // Evita lanzar después un app.get redundante al mismo host lento.
+                    handled = true
+                } else {
+                    handled = finished
                 }
             } finally {
                 channel.close()
             }
             consumer.join()
+            handled || emittedCount > 0
         }
     }
 }

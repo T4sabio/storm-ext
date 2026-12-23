@@ -3,10 +3,9 @@ package com.stormunblessed
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
-import java.net.URLDecoder
-import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -14,6 +13,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.URI
+import java.net.URLDecoder
+import android.util.Log
 
 class SoloLatinoProvider : MainAPI() {
     override var mainUrl = "https://sololatino.net"
@@ -60,6 +62,34 @@ class SoloLatinoProvider : MainAPI() {
     )
     private val xupalacePlayerRegex =
         """(go_to_player|go_to_playerVast)\('(.*?)'""".toRegex()
+    
+    private val maxDispatchDepth = 2
+    private val hlsTypes = setOf(
+        "m3u8",
+        "hls",
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+    )
+    private val hlsMimeTypes = setOf(
+        "application/vnd.apple.mpegurl",
+        "application/x-mpegurl",
+        "audio/mpegurl",
+        "audio/x-mpegurl",
+    )
+    private val videoTypes = setOf(
+        "mp4",
+        "webm",
+        "mkv",
+        "video/mp4",
+        "video/webm",
+        "video/x-matroska",
+    )
+
+    private enum class SpecialHandler {
+        EMBED69,
+        PELISSERIESHOY,
+        XUPALACE,
+    }
 
     private fun isCfChallenge(cfMitigated: String?): Boolean =
         cfMitigated?.equals("challenge", ignoreCase = true) == true
@@ -455,6 +485,95 @@ class SoloLatinoProvider : MainAPI() {
         return hex.toString()
     }
 
+    private fun detectDirectStreamType(
+        url: String,
+        resolvedType: String,
+        contentType: String? = null,
+    ): ExtractorLinkType? {
+        val normalizedType = resolvedType.trim().lowercase()
+        val normalizedMime = contentType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase()
+            .orEmpty()
+        val path = runCatching { URI(url).path.orEmpty() }
+            .getOrDefault(url.substringBefore('#').substringBefore('?'))
+            .lowercase()
+
+        return when {
+            normalizedType in hlsTypes ||
+                normalizedMime in hlsMimeTypes ||
+                path.endsWith(".m3u8") -> ExtractorLinkType.M3U8
+            normalizedType in videoTypes ||
+                normalizedMime.startsWith("video/") ||
+                path.endsWith(".mp4") ||
+                path.endsWith(".webm") ||
+                path.endsWith(".mkv") -> ExtractorLinkType.VIDEO
+            else -> null
+        }
+    }
+
+    private fun resolveSpecialHandler(url: String): SpecialHandler? {
+        val uri = runCatching { URI(url) }.getOrNull()
+        val host = uri?.host?.lowercase()?.removePrefix("www.")
+        val path = uri?.path.orEmpty().lowercase()
+        return when {
+            host == "embed69.org" -> SpecialHandler.EMBED69
+            host == "player.pelisserieshoy.com" -> SpecialHandler.PELISSERIESHOY
+            host == "xupalace.org" && path.startsWith("/video") -> SpecialHandler.XUPALACE
+            host == null && url.startsWith("https://embed69.org/", ignoreCase = true) ->
+                SpecialHandler.EMBED69
+            host == null && url.startsWith("https://player.pelisserieshoy.com/", ignoreCase = true) ->
+                SpecialHandler.PELISSERIESHOY
+            host == null && url.startsWith("https://xupalace.org/video", ignoreCase = true) ->
+                SpecialHandler.XUPALACE
+            else -> null
+        }
+    }
+
+    private fun resolveRelativeUrl(baseUrl: String, raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank() ||
+            trimmed.equals("about:blank", ignoreCase = true) ||
+            trimmed.startsWith("javascript:", ignoreCase = true) ||
+            trimmed.startsWith("data:", ignoreCase = true)
+        ) {
+            return null
+        }
+        return when {
+            trimmed.startsWith("//") -> "https:$trimmed"
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            else -> runCatching { URI(baseUrl).resolve(trimmed).toString() }
+                .getOrNull()
+                ?.takeIf {
+                    it.startsWith("http://", ignoreCase = true) ||
+                        it.startsWith("https://", ignoreCase = true)
+                }
+        }
+    }
+
+    private fun emitDirectLink(
+        groupLang: String,
+        serverName: String,
+        url: String,
+        type: ExtractorLinkType,
+        refererUrl: String,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        callback.invoke(
+            newExtractorLink(
+                normalizeSourceServer(serverName),
+                standardSourceName(groupLang, serverName),
+                url,
+            ) {
+                this.type = type
+                this.referer = refererUrl
+                this.headers = mapOf("User-Agent" to browserUserAgent)
+            }
+        )
+    }
+
     private suspend fun dispatchResolvedLink(
         groupLang: String,
         serverName: String,
@@ -464,32 +583,51 @@ class SoloLatinoProvider : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
         failedHttp: java.util.concurrent.atomic.AtomicInteger,
+        depth: Int = 0,
+        visited: Set<String> = emptySet(),
     ) {
+        val targetUrl = resolvedUrl.trim()
+        if (targetUrl.isBlank()) return
+        if (targetUrl in visited || depth > maxDispatchDepth) {
+            Log.w(
+                "SoloLatino",
+                "LINKS dispatch STOP | depth=$depth url=$targetUrl (ciclo o profundidad máxima)"
+            )
+            return
+        }
+        val nextVisited = visited + targetUrl
+
+        // 1) Enlace directo (mp4/webm/mkv o m3u8/hls por tipo o extensión)
+        val directStreamType = detectDirectStreamType(targetUrl, resolvedType)
+        if (directStreamType != null) {
+            Log.d(
+                "SoloLatino",
+                "LINKS direct type=$directStreamType rawType='$resolvedType' url=$targetUrl"
+            )
+            emitDirectLink(groupLang, serverName, targetUrl, directStreamType, refererUrl, callback)
+            return
+        }
+
         val embedHeaders = mapOf(
             "User-Agent" to browserUserAgent,
             "Referer" to "$mainUrl/",
         )
-        when {
-            resolvedType == "mp4" -> callback.invoke(
-                newExtractorLink(
-                    normalizeSourceServer(serverName),
-                    standardSourceName(groupLang, serverName),
-                    resolvedUrl
-                )
-            )
-            resolvedUrl.startsWith("https://embed69.org/") -> {
-                Embed69Extractor.load(resolvedUrl, refererUrl, subtitleCallback, callback)
+
+        // 2) Manejadores propios y fallback inteligente
+        when (resolveSpecialHandler(targetUrl)) {
+            SpecialHandler.EMBED69 -> {
+                Embed69Extractor.load(targetUrl, refererUrl, subtitleCallback, callback)
             }
-            resolvedUrl.startsWith("https://player.pelisserieshoy.com/") -> {
-                PelisserieshoyExtractor.load(resolvedUrl, subtitleCallback, callback)
+            SpecialHandler.PELISSERIESHOY -> {
+                PelisserieshoyExtractor.load(targetUrl, subtitleCallback, callback)
             }
-            resolvedUrl.startsWith("https://xupalace.org/video") -> {
-                val res = app.get(resolvedUrl, headers = embedHeaders)
+            SpecialHandler.XUPALACE -> {
+                val res = app.get(targetUrl, headers = embedHeaders)
                 val body = res.text
-                val finalUrl = res.url.ifBlank { resolvedUrl }
+                val finalUrl = res.url.ifBlank { targetUrl }
                 if (!validateSubEndpointResponse(
                         context = "LINKS xupalace",
-                        requestUrl = resolvedUrl,
+                        requestUrl = targetUrl,
                         finalUrl = finalUrl,
                         code = res.code,
                         cfMitigated = res.headers["cf-mitigated"],
@@ -512,20 +650,81 @@ class SoloLatinoProvider : MainAPI() {
                 SoloLatinoConcurrency.forEachLimited(
                     items = links,
                     maxConcurrency = SoloLatinoConcurrency.MAX_CONCURRENT_XUPALACE_LINKS,
-                ) { targetUrl ->
-                    loadSourceNameExtractor(groupLang, targetUrl, refererUrl, subtitleCallback, callback)
+                ) { xupalaceTarget ->
+                    loadSourceNameExtractor(groupLang, xupalaceTarget, refererUrl, subtitleCallback, callback)
                 }
             }
-            else -> {
-                val res = app.get(resolvedUrl, headers = embedHeaders)
+            null -> {
+                // Primero prueba el extractor nativo de CloudStream sin gastar un app.get previo
+                if (loadSourceNameExtractor(groupLang, targetUrl, refererUrl, subtitleCallback, callback)) {
+                    Log.d("SoloLatino", "LINKS else handled by direct extractor url=$targetUrl")
+                    return
+                }
+
+                val res = app.get(targetUrl, headers = embedHeaders)
+                val finalUrl = res.url.ifBlank { targetUrl }
+                val contentType = res.headers["content-type"]
+                    ?.substringBefore(';')
+                    ?.trim()
+                    ?.lowercase()
+                val cfMitigated = res.headers["cf-mitigated"]
+
+                // Detecta stream directo por Content-Type (o extensión tras redirección) antes de leer res.text
+                val responseStreamType = if (finalUrl != targetUrl) {
+                    detectDirectStreamType(finalUrl, "", contentType)
+                } else {
+                    detectDirectStreamType("", "", contentType)
+                }
+                if (responseStreamType != null) {
+                    if (res.code in 200..299 && !isCfChallenge(cfMitigated)) {
+                        Log.d(
+                            "SoloLatino",
+                            "LINKS else direct stream code=${res.code} contentType=$contentType " +
+                                "type=$responseStreamType url=$finalUrl"
+                        )
+                        emitDirectLink(groupLang, serverName, finalUrl, responseStreamType, refererUrl, callback)
+                    } else {
+                        failedHttp.incrementAndGet()
+                        Log.w(
+                            "SoloLatino",
+                            "LINKS else direct stream HTTP_FAIL | http=${res.code} " +
+                                "url=$targetUrl finalUrl=$finalUrl cfMitigated=$cfMitigated contentType=$contentType"
+                        )
+                    }
+                    return
+                }
+
+                // Si hubo redirección HTTP hacia un manejador propio o un host compatible, re-enruta antes de parsear HTML
+                if (finalUrl != targetUrl && finalUrl !in nextVisited && depth < maxDispatchDepth) {
+                    if (resolveSpecialHandler(finalUrl) != null) {
+                        Log.d("SoloLatino", "LINKS else redirect to handler from=$targetUrl to=$finalUrl")
+                        dispatchResolvedLink(
+                            groupLang = groupLang,
+                            serverName = serverName,
+                            resolvedUrl = finalUrl,
+                            resolvedType = "",
+                            refererUrl = refererUrl,
+                            subtitleCallback = subtitleCallback,
+                            callback = callback,
+                            failedHttp = failedHttp,
+                            depth = depth + 1,
+                            visited = nextVisited,
+                        )
+                        return
+                    }
+                    if (loadSourceNameExtractor(groupLang, finalUrl, refererUrl, subtitleCallback, callback)) {
+                        Log.d("SoloLatino", "LINKS else redirect handled by extractor from=$targetUrl to=$finalUrl")
+                        return
+                    }
+                }
+
                 val body = res.text
-                val finalUrl = res.url.ifBlank { resolvedUrl }
                 if (!validateSubEndpointResponse(
                         context = "LINKS else",
-                        requestUrl = resolvedUrl,
+                        requestUrl = targetUrl,
                         finalUrl = finalUrl,
                         code = res.code,
-                        cfMitigated = res.headers["cf-mitigated"],
+                        cfMitigated = cfMitigated,
                         retryAfter = res.headers["retry-after"],
                         contentType = res.headers["content-type"],
                         body = body,
@@ -534,15 +733,32 @@ class SoloLatinoProvider : MainAPI() {
                 ) {
                     return
                 }
-                val iframeSrc = res.document.selectFirst("iframe")?.attr("src")
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-                Log.d(
-                    "SoloLatino",
-                    "LINKS else code=${res.code} url=$finalUrl iframe=$iframeSrc"
-                )
-                iframeSrc?.let {
-                    loadSourceNameExtractor(groupLang, it, refererUrl, subtitleCallback, callback)
+
+                // Manifiesto HLS sin extensión .m3u8 ni Content-Type estándar
+                if (body.trimStart { it.isWhitespace() || it == '\uFEFF' }
+                        .startsWith("#EXTM3U", ignoreCase = true)
+                ) {
+                    Log.d("SoloLatino", "LINKS else manifest #EXTM3U code=${res.code} url=$finalUrl")
+                    emitDirectLink(groupLang, serverName, finalUrl, ExtractorLinkType.M3U8, refererUrl, callback)
+                    return
+                }
+
+                val iframeSrc = res.document.select("iframe[src]")
+                    .firstNotNullOfOrNull { resolveRelativeUrl(finalUrl, it.attr("src")) }
+                Log.d("SoloLatino", "LINKS else code=${res.code} url=$finalUrl iframe=$iframeSrc")
+                if (iframeSrc != null && iframeSrc !in nextVisited && depth < maxDispatchDepth) {
+                    dispatchResolvedLink(
+                        groupLang = groupLang,
+                        serverName = serverName,
+                        resolvedUrl = iframeSrc,
+                        resolvedType = "iframe",
+                        refererUrl = refererUrl,
+                        subtitleCallback = subtitleCallback,
+                        callback = callback,
+                        failedHttp = failedHttp,
+                        depth = depth + 1,
+                        visited = nextVisited,
+                    )
                 }
             }
         }
