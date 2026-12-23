@@ -8,9 +8,9 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.URLEncoder
 
@@ -39,8 +39,23 @@ object PelisserieshoyExtractor {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
     private const val SEC_CH_UA =
         "\"Brave\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\""
-        
-    
+
+    private val ABORT_HTTP_CODES = setOf(401, 403, 429, 503)
+    private val BLOCK_CHALLENGE_ID = Regex(
+        """\bid\s*=\s*["'](?:anubis_challenge|challenge-error-text|challenge-running|cf-error-details)["']""",
+        RegexOption.IGNORE_CASE
+    )
+    private val HTML_TITLE = Regex(
+        """<title[^>]*>(.*?)</title>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+
+    private enum class HttpStatusOutcome {
+        OK,
+        SKIP_SERVER,
+        ABORT_ALL,
+    }
+
     private data class PendingIframe(
         val lang: String,
         val serverName: String,
@@ -67,7 +82,100 @@ object PelisserieshoyExtractor {
     private fun proxyUrl(stream: String, sig: String?): String {
         if (sig.isNullOrBlank() || stream.contains("/p.php")) return stream
         return "$MAIN_URL/p.php?url=${URLEncoder.encode(stream, "UTF-8")}" +
-                "&sig=${URLEncoder.encode(sig, "UTF-8")}"
+            "&sig=${URLEncoder.encode(sig, "UTF-8")}"
+    }
+
+    private fun mergeValidCookies(
+        current: Map<String, String>,
+        incoming: Map<String, String>,
+    ): Map<String, String> {
+        if (incoming.isEmpty()) return current
+        val valid = incoming.filter { (name, value) ->
+            name.isNotBlank() && value.isNotBlank()
+        }
+        return if (valid.isEmpty()) current else current + valid
+    }
+
+    private fun isCfChallenge(cfMitigated: String?): Boolean =
+        cfMitigated?.equals("challenge", ignoreCase = true) == true
+
+    private fun detectBlockReason(body: String, cfMitigated: String?): String? {
+        if (isCfChallenge(cfMitigated)) {
+            return "cf-mitigated=$cfMitigated"
+        }
+        val idMatch = BLOCK_CHALLENGE_ID.find(body)
+        if (idMatch != null) {
+            return "challenge_node(${idMatch.value})"
+        }
+        val title = HTML_TITLE.find(body)?.groupValues?.get(1)
+            ?.replace("&#39;", "'")
+            ?.replace("&#x27;", "'", ignoreCase = true)
+            ?.replace("&apos;", "'", ignoreCase = true)
+            ?.trim()
+            .orEmpty()
+        val isBlockTitle = title.equals("Just a moment...", ignoreCase = true) ||
+            title.equals("Un momento...", ignoreCase = true) ||
+            title.contains("Attention Required! | Cloudflare", ignoreCase = true) ||
+            title.equals("Access denied", ignoreCase = true) ||
+            title.equals("Acceso denegado", ignoreCase = true) ||
+            title.equals("Making sure you're not a bot!", ignoreCase = true)
+        return if (isBlockTitle) "block_title('$title')" else null
+    }
+
+    private fun validateResponse(
+        step: String,
+        requestUrl: String,
+        finalUrl: String,
+        code: Int,
+        cfMitigated: String?,
+        retryAfter: String?,
+        contentType: String?,
+        body: String,
+        allowEmptyBody: Boolean,
+    ): HttpStatusOutcome {
+        val finalPart = if (finalUrl.isNotBlank() && finalUrl != requestUrl) " finalUrl=$finalUrl" else ""
+        val retryPart = if (!retryAfter.isNullOrBlank()) " retryAfter=$retryAfter" else ""
+        val typePart = if (!contentType.isNullOrBlank()) " contentType=$contentType" else ""
+
+        if (isCfChallenge(cfMitigated)) {
+            Log.w(
+                TAG,
+                "PELISSERIESHOY step=$step CF_CHALLENGE | http=$code url=$requestUrl$finalPart " +
+                    "cfMitigated=$cfMitigated$retryPart"
+            )
+            return HttpStatusOutcome.ABORT_ALL
+        }
+        if (code !in 200..299) {
+            val outcome = if (code in ABORT_HTTP_CODES) {
+                HttpStatusOutcome.ABORT_ALL
+            } else {
+                HttpStatusOutcome.SKIP_SERVER
+            }
+            Log.w(
+                TAG,
+                "PELISSERIESHOY step=$step HTTP_FAIL | http=$code url=$requestUrl$finalPart" +
+                    "$retryPart$typePart action=$outcome body=${body.take(200)}"
+            )
+            return outcome
+        }
+        if (!allowEmptyBody && body.isBlank()) {
+            Log.w(
+                TAG,
+                "PELISSERIESHOY step=$step EMPTY_BODY | http=$code url=$requestUrl$finalPart$typePart"
+            )
+            return HttpStatusOutcome.SKIP_SERVER
+        }
+        if (body.isNotBlank()) {
+            detectBlockReason(body, cfMitigated)?.let { reason ->
+                Log.w(
+                    TAG,
+                    "PELISSERIESHOY step=$step BLOCKED_PAGE | http=$code url=$requestUrl$finalPart " +
+                        "reason=$reason$typePart"
+                )
+                return HttpStatusOutcome.ABORT_ALL
+            }
+        }
+        return HttpStatusOutcome.OK
     }
 
     suspend fun load(
@@ -115,11 +223,23 @@ object PelisserieshoyExtractor {
 
         val page = app.get(url, headers = iframeHeaders)
         val html = page.text
-        var activeCookies = page.cookies
         Log.d(
             TAG,
-            "player page -> code=${page.code} finalUrl=${page.url} len=${html.length} cookies=${activeCookies.keys}"
+            "player page -> code=${page.code} finalUrl=${page.url} len=${html.length} cookies=${page.cookies.keys}"
         )
+        val pageOutcome = validateResponse(
+            step = "player_page",
+            requestUrl = url,
+            finalUrl = page.url,
+            code = page.code,
+            cfMitigated = page.headers["cf-mitigated"],
+            retryAfter = page.headers["retry-after"],
+            contentType = page.headers["content-type"],
+            body = html,
+            allowEmptyBody = false,
+        )
+        if (pageOutcome != HttpStatusOutcome.OK) return
+        var activeCookies = mergeValidCookies(emptyMap(), page.cookies)
 
         // 2) Variables del JS (regex tolerantes a espacios y tipo de comillas)
         val token = Regex("""_t\s*=\s*['"]([a-f0-9]+)['"]""").find(html)?.groupValues?.get(1)
@@ -138,6 +258,7 @@ object PelisserieshoyExtractor {
         val tk = fnv1a("$rt|clk|$qc")
 
         // /s.php es same-origin: cabeceras fetch iguales a las del navegador (sin X-Requested-With)
+        val apiUrl = "$MAIN_URL/s.php"
         val postHeaders = mapOf(
             "User-Agent" to USER_AGENT,
             "Accept" to "*/*",
@@ -166,24 +287,47 @@ object PelisserieshoyExtractor {
 
         // 3) a=click inicial (con ts=1 y tk): habilita el listado de servidores
         val initClickRes = app.post(
-            "$MAIN_URL/s.php",
+            apiUrl,
             headers = postHeaders,
             cookies = activeCookies,
             data = form("click", includeTs = true)
         )
         Log.d(TAG, "click(init) -> code=${initClickRes.code} body=${initClickRes.text.take(200)}")
-        activeCookies = activeCookies + initClickRes.cookies
+        val initClickOutcome = validateResponse(
+            step = "click_init",
+            requestUrl = apiUrl,
+            finalUrl = initClickRes.url,
+            code = initClickRes.code,
+            cfMitigated = initClickRes.headers["cf-mitigated"],
+            retryAfter = initClickRes.headers["retry-after"],
+            contentType = initClickRes.headers["content-type"],
+            body = initClickRes.text,
+            allowEmptyBody = true,
+        )
+        if (initClickOutcome != HttpStatusOutcome.OK) return
+        activeCookies = mergeValidCookies(activeCookies, initClickRes.cookies)
 
         // 4) a=1 (con tk): lista de servidores
         val scanRes = app.post(
-            "$MAIN_URL/s.php",
+            apiUrl,
             headers = postHeaders,
             cookies = activeCookies,
             data = form("1")
         )
         Log.d(TAG, "scan -> code=${scanRes.code} body=${scanRes.text.take(500)}")
-        activeCookies = activeCookies + scanRes.cookies
-        if (scanRes.code != 200) return
+        val scanOutcome = validateResponse(
+            step = "scan",
+            requestUrl = apiUrl,
+            finalUrl = scanRes.url,
+            code = scanRes.code,
+            cfMitigated = scanRes.headers["cf-mitigated"],
+            retryAfter = scanRes.headers["retry-after"],
+            contentType = scanRes.headers["content-type"],
+            body = scanRes.text,
+            allowEmptyBody = false,
+        )
+        if (scanOutcome != HttpStatusOutcome.OK) return
+        activeCookies = mergeValidCookies(activeCookies, scanRes.cookies)
 
         val scan = scanRes.parsedSafe<PlayerScanResponse>() ?: return
 
@@ -233,11 +377,13 @@ object PelisserieshoyExtractor {
             }
 
             try {
-                for ((lang, servers) in langServers) {
+                var processed = 0
+                serverLoop@ for ((lang, servers) in langServers) {
                     for ((serverName, serverId) in servers) {
+                        processed++
                         val data = try {
                             val srvClickRes = app.post(
-                                "$MAIN_URL/s.php",
+                                apiUrl,
                                 headers = postHeaders,
                                 cookies = activeCookies,
                                 data = form("click", v = serverId, includeTs = true)
@@ -246,10 +392,31 @@ object PelisserieshoyExtractor {
                                 TAG,
                                 "click($serverName/$lang) -> code=${srvClickRes.code} body=${srvClickRes.text.take(200)}"
                             )
-                            activeCookies = activeCookies + srvClickRes.cookies
+                            val clickOutcome = validateResponse(
+                                step = "click($serverName/$lang)",
+                                requestUrl = apiUrl,
+                                finalUrl = srvClickRes.url,
+                                code = srvClickRes.code,
+                                cfMitigated = srvClickRes.headers["cf-mitigated"],
+                                retryAfter = srvClickRes.headers["retry-after"],
+                                contentType = srvClickRes.headers["content-type"],
+                                body = srvClickRes.text,
+                                allowEmptyBody = true,
+                            )
+                            if (clickOutcome == HttpStatusOutcome.ABORT_ALL) {
+                                val skipped = totalServers - processed
+                                Log.w(
+                                    TAG,
+                                    "PELISSERIESHOY abortando secuencia tras click($serverName/$lang) " +
+                                        "(restantes=$skipped + a=2 de este servidor)"
+                                )
+                                break@serverLoop
+                            }
+                            if (clickOutcome == HttpStatusOutcome.SKIP_SERVER) continue
+                            activeCookies = mergeValidCookies(activeCookies, srvClickRes.cookies)
 
                             val r = app.post(
-                                "$MAIN_URL/s.php",
+                                apiUrl,
                                 headers = postHeaders,
                                 cookies = activeCookies,
                                 data = form("2", v = serverId)
@@ -258,7 +425,28 @@ object PelisserieshoyExtractor {
                                 TAG,
                                 "resolve($serverName/$lang) -> code=${r.code} body=${r.text.take(300)}"
                             )
-                            if (r.code != 200) continue
+                            val resolveOutcome = validateResponse(
+                                step = "resolve($serverName/$lang)",
+                                requestUrl = apiUrl,
+                                finalUrl = r.url,
+                                code = r.code,
+                                cfMitigated = r.headers["cf-mitigated"],
+                                retryAfter = r.headers["retry-after"],
+                                contentType = r.headers["content-type"],
+                                body = r.text,
+                                allowEmptyBody = false,
+                            )
+                            if (resolveOutcome == HttpStatusOutcome.ABORT_ALL) {
+                                val skipped = totalServers - processed
+                                Log.w(
+                                    TAG,
+                                    "PELISSERIESHOY abortando secuencia tras resolve($serverName/$lang) " +
+                                        "(restantes=$skipped)"
+                                )
+                                break@serverLoop
+                            }
+                            if (resolveOutcome == HttpStatusOutcome.SKIP_SERVER) continue
+                            activeCookies = mergeValidCookies(activeCookies, r.cookies)
                             r.parsedSafe<PlayerResolveResponse>() ?: continue
                         } catch (e: CancellationException) {
                             throw e
