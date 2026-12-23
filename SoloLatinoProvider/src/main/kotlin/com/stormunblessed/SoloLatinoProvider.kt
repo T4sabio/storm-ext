@@ -553,7 +553,7 @@ class SoloLatinoProvider : MainAPI() {
         }
     }
 
-    private fun emitDirectLink(
+    private suspend fun emitDirectLink(
         groupLang: String,
         serverName: String,
         url: String,
