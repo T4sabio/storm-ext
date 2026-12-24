@@ -6,10 +6,15 @@ import com.lagradost.cloudstream3.utils.INFER_TYPE
 import com.lagradost.cloudstream3.utils.getQualityFromName
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import org.jsoup.nodes.Document
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.jsoup.nodes.Element
 
-class LACartoonsProvider:MainAPI() {
+class LACartoonsProvider : MainAPI() {
     override var mainUrl = "https://www.lacartoons.com"
     override var name = "LACartoons"
     override var lang = "mx"
@@ -21,36 +26,99 @@ class LACartoonsProvider:MainAPI() {
         TvType.TvSeries
     )
 
-    override val mainPage = mainPageOf(
-        "/?Categoria_id=1" to "Nickelodeon",
-        "/?Categoria_id=2" to "Cartoon Network",
-        "/?Categoria_id=3" to "Fox Kids",
-        "/?Categoria_id=4" to "Hanna Barbera",
-        "/?Categoria_id=5" to "Disney",
-        "/?Categoria_id=6" to "Warner Channel",
-        "/?Categoria_id=7" to "Marvel",
-        "/?Categoria_id=8" to "Otros",
-    )
+    // Entrada única para construir las secciones dinámicamente desde ul.botontes-categorias
+    override val mainPage = mainPageOf("" to "Categorías")
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val document = app.get("$mainUrl/${request.data}&page=$page").document
-        val home = document.select(".categorias .conjuntos-series a")
+        if (page > 1) {
+            return newHomePageResponse(emptyList<HomePageList>(), hasNext = false)
+        }
+
+        val baseUrl = mainUrl.trimEnd('/')
+        val homeResponse = app.get("$baseUrl/")
+        if (homeResponse.code !in 200..299) {
+            throw ErrorLoadingException("Error HTTP ${homeResponse.code} al cargar $baseUrl")
+        }
+
+        val categories = homeResponse.document
+            .select("ul.botontes-categorias li")
+            .mapIndexedNotNull { index, li ->
+                val categoryName = li.selectFirst("button")?.text()?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: li.text().trim().takeIf { it.isNotEmpty() }
+                    ?: return@mapIndexedNotNull null
+                val categoryId = li.selectFirst("input[name=Categoria_id]")?.attr("value")?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: (index + 1).toString()
+                categoryName to categoryId
+            }
+            .distinctBy { it.second }
+
+        if (categories.isEmpty()) {
+            throw ErrorLoadingException("No se encontraron categorías en ul.botontes-categorias")
+        }
+
+        val lists = coroutineScope {
+            val semaphore = Semaphore(4)
+            categories.map { (categoryName, categoryId) ->
+                async {
+                    semaphore.withPermit {
+                        fetchCategorySection(baseUrl, categoryName, categoryId, page = 1)
+                    }
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        if (lists.isEmpty()) {
+            throw ErrorLoadingException("No se pudo cargar el contenido de las categorías")
+        }
+
+        return newHomePageResponse(lists, hasNext = false)
+    }
+
+    private suspend fun fetchCategorySection(
+        baseUrl: String,
+        categoryName: String,
+        categoryId: String,
+        page: Int
+    ): HomePageList? {
+        val url = "$baseUrl/?Categoria_id=$categoryId&page=$page"
+        val response = try {
+            app.get(url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        }
+
+        if (response.code !in 200..299) return null
+
+        val items = response.document
+            .select(".categorias .conjuntos-series a")
             .mapNotNull { it.toSearchResult() }
-        return newHomePageResponse(
-            list = HomePageList(
-                name = request.name,
-                list = home,
-                isHorizontalImages = false
-            ),
-            hasNext = true
+
+        if (items.isEmpty()) return null
+
+        return HomePageList(
+            name = categoryName,
+            list = items,
+            isHorizontalImages = false
         )
     }
 
-    private fun Element.toSearchResult(): SearchResponse {
-        val title = this.selectFirst("p.nombre-serie")?.text() ?: "No title"
-        val href = fixUrl(this.attr("href"))
-        val posterUrl = fixUrl(this.selectFirst("img")!!.attr("src"))
-        return newMovieSearchResponse(title, href, TvType.Movie) {
+    private fun Element.toSearchResult(): SearchResponse? {
+        val href = this.attr("href").trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let { fixUrl(it) }
+            ?: return null
+        val title = this.selectFirst("p.nombre-serie")?.text()?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+        val posterUrl = this.selectFirst("img")?.attr("src")?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { fixUrl(it) }
+
+        return newTvSeriesSearchResponse(title, href, TvType.Cartoon) {
             this.posterUrl = posterUrl
         }
     }
@@ -78,14 +146,14 @@ class LACartoonsProvider:MainAPI() {
             val epnum = regexep.find(title!!)?.destructured?.component1()
             newEpisode(
                 fixUrl(href!!),
-            ){
+            ) {
                 this.name = name
                 this.season = seasonnum.toString().toIntOrNull()
                 this.episode = epnum.toString().toIntOrNull()
             }
         }
         val recommendations = doc.select(".series-recomendadas a").mapNotNull { it.toSearchResult() }
-        return newTvSeriesLoadResponse(title!!, url, TvType.Cartoon, episodes){
+        return newTvSeriesLoadResponse(title!!, url, TvType.Cartoon, episodes) {
             this.posterUrl = fixUrl(poster!!)
             this.backgroundPosterUrl = fixUrl(backposter!!)
             this.plot = description

@@ -490,7 +490,10 @@ class SoloLatinoProvider : MainAPI() {
         resolvedType: String,
         contentType: String? = null,
     ): ExtractorLinkType? {
-        val normalizedType = resolvedType.trim().lowercase()
+        val normalizedType = resolvedType
+            .substringBefore(';')
+            .trim()
+            .lowercase()
         val normalizedMime = contentType
             ?.substringBefore(';')
             ?.trim()
@@ -553,6 +556,45 @@ class SoloLatinoProvider : MainAPI() {
         }
     }
 
+    private fun extractOrigin(rawUrl: String): String? = runCatching {
+        val uri = URI(rawUrl)
+        val scheme = uri.scheme?.lowercase()?.takeIf { it == "http" || it == "https" }
+            ?: return@runCatching null
+        val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val port = uri.port
+        val needsPort = port != -1 &&
+            !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+        if (needsPort) "$scheme://$host:$port" else "$scheme://$host"
+    }.getOrNull()
+
+    private fun buildDirectStreamHeaders(
+        streamUrl: String,
+        refererUrl: String,
+        type: ExtractorLinkType,
+    ): Map<String, String> {
+        val isM3u8 = type == ExtractorLinkType.M3U8
+        val streamOrigin = extractOrigin(streamUrl)
+        val refererOrigin = extractOrigin(refererUrl)
+        return linkedMapOf(
+            "User-Agent" to browserUserAgent,
+            "Accept" to "*/*",
+            "Accept-Language" to "es-419,es;q=0.9,en;q=0.8",
+            "Referer" to refererUrl,
+            "Sec-Ch-Ua" to "\"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+            "Sec-Ch-Ua-Mobile" to "?1",
+            "Sec-Ch-Ua-Platform" to "\"Android\"",
+            "Sec-Fetch-Dest" to if (isM3u8) "empty" else "video",
+            "Sec-Fetch-Mode" to if (isM3u8) "cors" else "no-cors",
+        ).apply {
+            if (streamOrigin != null && refererOrigin != null) {
+                put(
+                    "Sec-Fetch-Site",
+                    if (streamOrigin == refererOrigin) "same-origin" else "cross-site"
+                )
+            }
+        }
+    }
+
     private suspend fun emitDirectLink(
         groupLang: String,
         serverName: String,
@@ -561,6 +603,7 @@ class SoloLatinoProvider : MainAPI() {
         refererUrl: String,
         callback: (ExtractorLink) -> Unit,
     ) {
+        val effectiveReferer = refererUrl.trim().ifBlank { "$mainUrl/" }
         callback.invoke(
             newExtractorLink(
                 normalizeSourceServer(serverName),
@@ -568,8 +611,8 @@ class SoloLatinoProvider : MainAPI() {
                 url,
             ) {
                 this.type = type
-                this.referer = refererUrl
-                this.headers = mapOf("User-Agent" to browserUserAgent)
+                this.referer = effectiveReferer
+                this.headers = buildDirectStreamHeaders(url, effectiveReferer, type)
             }
         )
     }
@@ -596,27 +639,28 @@ class SoloLatinoProvider : MainAPI() {
             return
         }
         val nextVisited = visited + targetUrl
+        val effectiveReferer = refererUrl.trim().ifBlank { "$mainUrl/" }
 
         // 1) Enlace directo (mp4/webm/mkv o m3u8/hls por tipo o extensión)
         val directStreamType = detectDirectStreamType(targetUrl, resolvedType)
         if (directStreamType != null) {
             Log.d(
                 "SoloLatino",
-                "LINKS direct type=$directStreamType rawType='$resolvedType' url=$targetUrl"
+                "LINKS direct type=$directStreamType rawType='$resolvedType' url=$targetUrl referer=$effectiveReferer"
             )
-            emitDirectLink(groupLang, serverName, targetUrl, directStreamType, refererUrl, callback)
+            emitDirectLink(groupLang, serverName, targetUrl, directStreamType, effectiveReferer, callback)
             return
         }
 
         val embedHeaders = mapOf(
             "User-Agent" to browserUserAgent,
-            "Referer" to "$mainUrl/",
+            "Referer" to effectiveReferer,
         )
 
         // 2) Manejadores propios y fallback inteligente
         when (resolveSpecialHandler(targetUrl)) {
             SpecialHandler.EMBED69 -> {
-                Embed69Extractor.load(targetUrl, refererUrl, subtitleCallback, callback)
+                Embed69Extractor.load(targetUrl, effectiveReferer, subtitleCallback, callback)
             }
             SpecialHandler.PELISSERIESHOY -> {
                 PelisserieshoyExtractor.load(targetUrl, subtitleCallback, callback)
@@ -651,12 +695,12 @@ class SoloLatinoProvider : MainAPI() {
                     items = links,
                     maxConcurrency = SoloLatinoConcurrency.MAX_CONCURRENT_XUPALACE_LINKS,
                 ) { xupalaceTarget ->
-                    loadSourceNameExtractor(groupLang, xupalaceTarget, refererUrl, subtitleCallback, callback)
+                    loadSourceNameExtractor(groupLang, xupalaceTarget, effectiveReferer, subtitleCallback, callback)
                 }
             }
             null -> {
                 // Primero prueba el extractor nativo de CloudStream sin gastar un app.get previo
-                if (loadSourceNameExtractor(groupLang, targetUrl, refererUrl, subtitleCallback, callback)) {
+                if (loadSourceNameExtractor(groupLang, targetUrl, effectiveReferer, subtitleCallback, callback)) {
                     Log.d("SoloLatino", "LINKS else handled by direct extractor url=$targetUrl")
                     return
                 }
@@ -682,7 +726,7 @@ class SoloLatinoProvider : MainAPI() {
                             "LINKS else direct stream code=${res.code} contentType=$contentType " +
                                 "type=$responseStreamType url=$finalUrl"
                         )
-                        emitDirectLink(groupLang, serverName, finalUrl, responseStreamType, refererUrl, callback)
+                        emitDirectLink(groupLang, serverName, finalUrl, responseStreamType, effectiveReferer, callback)
                     } else {
                         failedHttp.incrementAndGet()
                         Log.w(
@@ -703,7 +747,7 @@ class SoloLatinoProvider : MainAPI() {
                             serverName = serverName,
                             resolvedUrl = finalUrl,
                             resolvedType = "",
-                            refererUrl = refererUrl,
+                            refererUrl = effectiveReferer,
                             subtitleCallback = subtitleCallback,
                             callback = callback,
                             failedHttp = failedHttp,
@@ -712,7 +756,7 @@ class SoloLatinoProvider : MainAPI() {
                         )
                         return
                     }
-                    if (loadSourceNameExtractor(groupLang, finalUrl, refererUrl, subtitleCallback, callback)) {
+                    if (loadSourceNameExtractor(groupLang, finalUrl, effectiveReferer, subtitleCallback, callback)) {
                         Log.d("SoloLatino", "LINKS else redirect handled by extractor from=$targetUrl to=$finalUrl")
                         return
                     }
@@ -739,7 +783,7 @@ class SoloLatinoProvider : MainAPI() {
                         .startsWith("#EXTM3U", ignoreCase = true)
                 ) {
                     Log.d("SoloLatino", "LINKS else manifest #EXTM3U code=${res.code} url=$finalUrl")
-                    emitDirectLink(groupLang, serverName, finalUrl, ExtractorLinkType.M3U8, refererUrl, callback)
+                    emitDirectLink(groupLang, serverName, finalUrl, ExtractorLinkType.M3U8, effectiveReferer, callback)
                     return
                 }
 
@@ -752,7 +796,7 @@ class SoloLatinoProvider : MainAPI() {
                         serverName = serverName,
                         resolvedUrl = iframeSrc,
                         resolvedType = "iframe",
-                        refererUrl = refererUrl,
+                        refererUrl = finalUrl,
                         subtitleCallback = subtitleCallback,
                         callback = callback,
                         failedHttp = failedHttp,
